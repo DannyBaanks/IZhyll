@@ -1,0 +1,62 @@
++ date -Is
+2026-12-18T00:08:13-06:00
++ zig version
+0.16.0
++ uname -smr
+Linux 7.0.0-44-generic x86_64
++ git rev-parse --short HEAD
+e40cc2c
++ export IZHYLL_BIN=/home/danny/.local/bin/izhyll
++ IZHYLL_BIN=/home/danny/.local/bin/izhyll
++ izhyll --version
+IZhyll 0.1.0-dev (Linux, Landlock)
++ sha256sum /home/danny/.local/bin/izhyll /home/danny/.local/share/applications/izhyll.desktop
+beaf4ec8c7633c841b31a8c058952f21366132d32cfe09a6785a8aa2ab02b9d3  /home/danny/.local/bin/izhyll
+afbd2ddf8f8c0ad4c2885b90e757ce0c8ae3404361acc985b2a0d6aa310e68d1  /home/danny/.local/share/applications/izhyll.desktop
++ desktop-file-validate /home/danny/.local/share/applications/izhyll.desktop
++ zig fmt --check src/contracts.zig src/execute.zig src/lex.zig src/linux.zig src/main.zig src/parse.zig src/preview.zig src/shell.zig build.zig
++ nice -n 16 zig build test -j1 --summary all
+Build Summary: 5/5 steps succeeded; 40/40 tests passed
+test success
++- run test 34 pass (34 total) 10ms MaxRSS:6M
+|  +- compile test Debug native cached 26ms MaxRSS:38M
++- run test 6 pass (6 total) 6ms MaxRSS:4M
+   +- compile test Debug native cached 12ms MaxRSS:37M
+
++ python3 -I tests/cli.py -v
+test_lex_offsets (__main__.Diagnostics.test_lex_offsets) ... ok
+test_rejections (__main__.Diagnostics.test_rejections) ... ok
+test_typed (__main__.Diagnostics.test_typed) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.013s
+
+OK
++ python3 -I tests/shell.py -v
+test_conditions (__main__.Execution.test_conditions) ... ok
+test_failed_cd (__main__.Execution.test_failed_cd) ... ok
+test_incident_as_inert_data (__main__.Execution.test_incident_as_inert_data) ... ok
+test_landlock_descendant (__main__.Execution.test_landlock_descendant) ... ok
+test_no_fallback (__main__.Execution.test_no_fallback) ... ok
+test_policy_before_pipeline (__main__.Execution.test_policy_before_pipeline) ... ok
+test_preflight (__main__.Execution.test_preflight) ... ok
+test_real_program_and_pipeline (__main__.Execution.test_real_program_and_pipeline) ... ok
+test_script_and_stdin (__main__.Execution.test_script_and_stdin) ... ok
+test_state (__main__.Execution.test_state) ... ok
+test_ctrl_c_and_recovery (__main__.Terminal.test_ctrl_c_and_recovery) ... ok
+test_history_completion_and_eof (__main__.Terminal.test_history_completion_and_eof) ... ok
+test_session_settings (__main__.Terminal.test_session_settings) ... ok
+
+----------------------------------------------------------------------
+Ran 13 tests in 0.202s
+
+OK
++ izhyll -c 'echo hola | tr a-z A-Z'
+HOLA
++ izhyll tests/hello.izh
+hello world
+1
++ izhyll -c 'export H="ISyCo Git"; printf "<%s>\n" $H'
+<ISyCo Git>
++ echo status=0
+status=0
