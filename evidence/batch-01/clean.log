@@ -1,0 +1,23 @@
+0.16.0
+Build Summary: 5/5 steps succeeded; 37/37 tests passed
+test success
++- run test 31 pass (31 total) 5ms MaxRSS:4M
+|  +- compile test Debug native success 5s MaxRSS:141M
++- run test 6 pass (6 total) 89ms MaxRSS:4M
+   +- compile test Debug native success 5s MaxRSS:138M
+
+Build Summary: 3/3 steps succeeded
+install success
++- install izhyll success
+   +- compile exe izhyll Debug native success 2s MaxRSS:140M
+
+test_lex_offsets (__main__.Diagnostics.test_lex_offsets) ... ok
+test_rejections (__main__.Diagnostics.test_rejections) ... ok
+test_typed (__main__.Diagnostics.test_typed) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.098s
+
+OK
+{"argv":[{"bytes":"printf","origin":"typed"},{"bytes":"%s\\n","origin":"typed"},{"bytes":"ISyCo Git","origin":"typed"},{"bytes":"$H","origin":"typed"},{"bytes":"","origin":"typed"}],"decision":"pending"}
+[{"kind":"word","start":0,"end":4},{"kind":"word","start":5,"end":9},{"kind":"pipe","start":10,"end":11},{"kind":"word","start":12,"end":14}]

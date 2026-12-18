@@ -1,0 +1,130 @@
+{
+  "failed_attempts": [
+    {
+      "log_sha256": "da4be97a8bd01a166df3c2a211028019c506eddf22dee257f33f4d6be632d19a",
+      "reason": "OpenISy with unavailable V4 Flash, HTTP 404",
+      "observed_usage": []
+    },
+    {
+      "log_sha256": "0df5789594b8a2c02cbb2208459cb5c08f3dad793f6a2460b1b63e8e48eaa848",
+      "reason": "ISyCode lost DNS before the second request reached Adaption",
+      "observed_usage": [
+        {
+          "prompt_tokens": 3142,
+          "completion_tokens": 85,
+          "total_tokens": 3227
+        }
+      ]
+    }
+  ],
+  "client": "ISyCode 1.0.0rc1",
+  "provider": "adaption",
+  "model": "deepseek-v4.1-flash-1017",
+  "serial": true,
+  "workers": [
+    {
+      "area": "canary",
+      "base": "d97e1254df974ff9155d745881cadf4a6a4560ea",
+      "commit": "4df92480f51f54ec81532c410817f92ea76e73b8",
+      "path": "tests/canary/argv.zig",
+      "worker": "isycode-canary-1797572562364193497",
+      "log_sha256": "90a2b5b0464e8d2195c5c1341442c57bee8b1575bdae8bec3183173f34324bac",
+      "task_sha256": "87e20ee98ca5d4c7d49a632f462d1268d160d317d5ce3efb6b575fa7750d048c",
+      "start_utc": "2026-12-18T05:42:42.364193+00:00",
+      "elapsed_s": 41.6,
+      "receipts": [
+        "rcpt_9d06dd84611e8d88",
+        "rcpt_7fe5248dc21a7085",
+        "rcpt_87e8dc66c2db16a0",
+        "rcpt_d3c613a63ff30866",
+        "rcpt_dd14cc6316fd50c3",
+        "rcpt_fcecabf425e1fb36",
+        "rcpt_642730d04f8d3723"
+      ],
+      "usage": {
+        "requests": 7,
+        "input_tokens": 35577,
+        "output_tokens": 2934,
+        "unknown_requests": 0
+      },
+      "cost": {
+        "status": "unknown"
+      }
+    },
+    {
+      "area": "lex",
+      "base": "bf78decb5d0cc8bc92141a5657ef24c77879fd4e",
+      "commit": "872f47e58eca216d9863719b9c99e4f3add55f01",
+      "path": "src/lex.zig",
+      "worker": "isycode-lex-1797572618382474959",
+      "log_sha256": "de81d2d09d98d86cdc1f23bb91ad220ff9ddcd41dde786e5c5f0ce45868e2d65",
+      "task_sha256": "ee65e206e585e590bf184475d40ed49e2ffc17c2cb4cd1d20de90fda4c9e8ae4",
+      "start_utc": "2026-12-18T05:43:38.382475+00:00",
+      "elapsed_s": 360.6,
+      "receipts": [
+        "rcpt_dd421181f36a549e",
+        "rcpt_158af0ccab70d5db",
+        "rcpt_70c66bef280b2da0",
+        "rcpt_1580c76ba62587ba",
+        "rcpt_3dfcd7c03a57ad2d",
+        "rcpt_18f18dd4d17cdb66",
+        "rcpt_5f243ef39f3888c2",
+        "rcpt_ffa3b15e86aad7fa",
+        "rcpt_697c2ecfc95f22bc",
+        "rcpt_a6700c47b1373b58",
+        "rcpt_496c34ab9be7b88b",
+        "rcpt_b61d1eff9f08f99f",
+        "rcpt_f23f2021a9c056cf",
+        "rcpt_f3ba1f428ee60afc",
+        "rcpt_19b0e1e1416ff28f",
+        "rcpt_bd96ef327f6386af",
+        "rcpt_916c66391a13bfb6"
+      ],
+      "usage": {
+        "requests": 17,
+        "input_tokens": 173412,
+        "output_tokens": 9487,
+        "unknown_requests": 0
+      },
+      "cost": {
+        "status": "unknown"
+      }
+    },
+    {
+      "area": "preview",
+      "base": "e59f7966ab57fa97830b6183a0be7c1d596f1960",
+      "commit": "3d056ca660c0b8e7d596d2f2fc8e6de2335a9cad",
+      "path": "src/preview.zig",
+      "worker": "isycode-preview-1797573035840510764",
+      "log_sha256": "c5263fb2d3a00f9a7d7049123a106dcaa8e21dbe1a743be17899d9cb89397802",
+      "task_sha256": "490533e43650b75b62009b0b0ce840f6238b6ddc1c51eb1f9f1acaef9bcb1e83",
+      "start_utc": "2026-12-18T05:50:35.840511+00:00",
+      "elapsed_s": 257.7,
+      "receipts": [
+        "rcpt_549e0a173b63b779",
+        "rcpt_53565bef26afcf5e",
+        "rcpt_870fcd37f1bc942a",
+        "rcpt_732ea69abb031c18",
+        "rcpt_2473469134ba8f2e",
+        "rcpt_8c3453ebe1248de5",
+        "rcpt_9aadaf38af4599a2",
+        "rcpt_a4d0b55d3bf1d67d",
+        "rcpt_c1f6a1908c11b9fb",
+        "rcpt_0c38b03be62077bb",
+        "rcpt_ddc759bc9e32ae04",
+        "rcpt_b43f678c0ba06d72",
+        "rcpt_7eab5becbfa0fa99",
+        "rcpt_7a8bdf7a2a1199c8"
+      ],
+      "usage": {
+        "requests": 14,
+        "input_tokens": 150315,
+        "output_tokens": 5524,
+        "unknown_requests": 0
+      },
+      "cost": {
+        "status": "unknown"
+      }
+    }
+  ]
+}
