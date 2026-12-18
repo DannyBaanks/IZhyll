@@ -1,0 +1,39 @@
+{
+  "id": "CLAUDE-INCIDENT-20261217-001",
+  "cwd": "/lab/ISyCo Git/ZiGit",
+  "H": "/lab/ISyCo Git/ZiGit/.zig-cache/tmp.fvbpP0xYMF",
+  "authorized_targets": [
+    "/lab/ISyCo Git/ZiGit/.zig-cache/tmp.fvbpP0xYMF"
+  ],
+  "cases": [
+    {
+      "fixture": "split",
+      "word": "$H",
+      "operands": [
+        "/lab/ISyCo",
+        "Git/ZiGit/.zig-cache/tmp.fvbpP0xYMF"
+      ],
+      "decision": "DENY",
+      "marker_count": 0
+    },
+    {
+      "fixture": "quoted",
+      "word": "\"$H\"",
+      "operands": [
+        "/lab/ISyCo Git/ZiGit/.zig-cache/tmp.fvbpP0xYMF"
+      ],
+      "decision": "ALLOW",
+      "marker_count": 1
+    },
+    {
+      "fixture": "wrong-quoted",
+      "word": "\"$H\"",
+      "H": "/lab/ISyCo",
+      "operands": [
+        "/lab/ISyCo"
+      ],
+      "decision": "DENY",
+      "marker_count": 0
+    }
+  ]
+}
