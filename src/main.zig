@@ -1,4 +1,4 @@
-// Developer diagnostics only. No evaluator, system shell or command dispatch.
+const shell = @import("shell.zig");
 const std = @import("std");
 const contracts = @import("contracts.zig");
 const lex = @import("lex.zig");
@@ -7,6 +7,9 @@ const typed = @import("preview.zig");
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
+    if (args.len < 2 or (!std.mem.eql(u8, args[1], "--lex") and !std.mem.eql(u8, args[1], "--preview-argv"))) {
+        std.process.exit(shell.start(arena, args[1..]));
+    }
     var buffer: [4096]u8 = undefined;
     var out = std.Io.File.stdout().writerStreaming(init.io, &buffer);
     inspect(args[1..], arena, &out.interface) catch |err| {
@@ -41,6 +44,7 @@ fn inspect(args: []const [:0]const u8, arena: std.mem.Allocator, out: *std.Io.Wr
 }
 
 test {
+    _ = shell;
     _ = contracts;
     _ = lex;
     _ = typed;

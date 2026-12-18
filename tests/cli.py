@@ -28,7 +28,7 @@ class Diagnostics(unittest.TestCase):
 
     def test_rejections(self):
         for args in [("--lex", 'echo "unterminated'), ("--lex", "echo x > marker"),
-                     ("--preview-argv", ""), ("--preview-argv",), ("-c", "printf oops"),
+                     ("--preview-argv", ""), ("--preview-argv",), ("-c",),
                      ("--preview-argv", b"\xff")]:
             with self.subTest(args=args):
                 result = subprocess.run([BINARY, *args], capture_output=True, timeout=3)

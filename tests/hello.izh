@@ -1,0 +1,4 @@
+# IZhyll script
+export DEMO='hello world'
+echo $DEMO
+false || echo $?
