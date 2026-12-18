@@ -8,6 +8,8 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    core.link_libc = true;
+    core.linkSystemLibrary("readline", .{});
     const exe = b.addExecutable(.{ .name = "izhyll", .root_module = core });
     b.installArtifact(exe);
     const tests = b.addTest(.{ .root_module = core });
