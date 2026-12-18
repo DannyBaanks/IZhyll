@@ -39,10 +39,15 @@ fn report(err: anyerror) u8 {
 fn prompt(buf: []u8, status: u8) [:0]const u8 {
     const label = host.env("IZHYLL_PROMPT") orelse "IZhyll";
     const cwd = host.env("PWD") orelse "?";
+    const home = host.env("HOME") orelse "";
+    const short = home.len > 1 and std.mem.startsWith(u8, cwd, home) and
+        (cwd.len == home.len or cwd[home.len] == '/');
+    const prefix = if (short) "~" else "";
+    const dir = if (short) cwd[home.len..] else cwd;
     const text = if (status == 0)
-        std.fmt.bufPrintZ(buf, "{s} [{s}] > ", .{ label, cwd }) catch return "IZhyll > "
+        std.fmt.bufPrintZ(buf, "{s} [{s}{s}] > ", .{ label, prefix, dir }) catch return "IZhyll > "
     else
-        std.fmt.bufPrintZ(buf, "{s} [{s}] !{d} > ", .{ label, cwd, status }) catch return "IZhyll > ";
+        std.fmt.bufPrintZ(buf, "{s} [{s}{s}] !{d} > ", .{ label, prefix, dir, status }) catch return "IZhyll > ";
     // Neither filenames nor a custom prompt may inject terminal escapes.
     for (text) |*ch| if (ch.* < 32 or ch.* == 127) {
         ch.* = '?';
@@ -52,6 +57,7 @@ fn prompt(buf: []u8, status: u8) [:0]const u8 {
 
 fn interactive() u8 {
     var state: engine.State = .{};
+    _ = c.setlocale(c.LC_CTYPE, "");
     _ = c.signal(c.SIGINT, interrupt);
     _ = c.signal(c.SIGQUIT, c.SIG_IGN);
     _ = c.signal(c.SIGTSTP, c.SIG_IGN);
@@ -114,6 +120,10 @@ fn script(a: std.mem.Allocator, path: ?[:0]const u8) ![]const u8 {
 fn session(a: std.mem.Allocator, args: []const [:0]const u8) !u8 {
     if (args.len == 1 and eql(u8, args[0], "--help")) {
         host.write(1, usage);
+        return 0;
+    }
+    if (args.len == 1 and eql(u8, args[0], "--version")) {
+        host.write(1, "IZhyll 0.1.0-dev (Linux, Landlock)\n");
         return 0;
     }
     const tty = c.isatty(0) == 1;

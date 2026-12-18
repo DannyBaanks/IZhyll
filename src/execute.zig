@@ -103,10 +103,22 @@ fn builtin(a: Allocator, state: *State, args: []const [:0]const u8) !?u8 {
         write(1, "\n");
         return 0;
     }
+    if (eql(u8, name, "history")) {
+        if (args.len != 1) return error.UnexpectedArgument;
+        const entries = c.history_list();
+        if (entries != null) {
+            var i: usize = 0;
+            while (entries[i] != null) : (i += 1) {
+                write(1, std.mem.span(entries[i].*.line));
+                write(1, "\n");
+            }
+        }
+        return 0;
+    }
     if (eql(u8, name, "help")) {
         write(1,
             \\IZhyll  |  Linux  |  Landlock
-            \\cd [dir|-]   pwd   export K=V   unset K   echo   help   exit [0..255]
+            \\cd [dir|-]   pwd   export K=V   unset K   echo   history   help   exit [0..255]
             \\PATH commands   |   &&   ||   ;   $NAME   $?   ~   quotes   # comments
             \\No file creation, writable opens, removal or truncation. No job control.
             \\In a terminal use Tab, arrows, Ctrl-C and Ctrl-D. Set IZHYLL_PROMPT to customize.

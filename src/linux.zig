@@ -3,6 +3,7 @@ const std = @import("std");
 pub const c = @cImport({
     @cDefine("_GNU_SOURCE", "1");
     @cInclude("stdio.h");
+    @cInclude("locale.h");
     @cInclude("stdlib.h");
     @cInclude("unistd.h");
     @cInclude("signal.h");

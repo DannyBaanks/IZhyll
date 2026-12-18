@@ -1,5 +1,4 @@
 """End-to-end checks using pipes and a controlling pseudoterminal. No real deletion."""
-import errno
 import json
 import os
 from pathlib import Path
@@ -137,6 +136,16 @@ class Terminal(unittest.TestCase):
                 return
             time.sleep(0.02)
         self.fail("Ctrl-D timed out")
+
+    def test_session_settings(self):
+        os.write(self.fd, "export IZHYLL_PROMPT='Dany'\n".encode())
+        self.read_until(b"Dany [~] > ")
+        os.write(self.fd, " echo piñata\n".encode())
+        self.assertIn("piñata".encode(), self.read_until(b"] > "))
+        os.write(self.fd,b"history\n")
+        out = self.read_until(b"] > ")
+        self.assertIn(b"export IZHYLL_PROMPT",out)
+        self.assertNotIn(b"echo",out)
 
     def test_ctrl_c_and_recovery(self):
         os.write(self.fd, b"echo discarded")
