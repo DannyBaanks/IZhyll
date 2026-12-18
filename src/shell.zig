@@ -98,15 +98,14 @@ fn interactive() u8 {
 }
 
 fn script(a: std.mem.Allocator, path: ?[:0]const u8) ![]const u8 {
-    const fd = if (path) |p| c.open(p.ptr, c.O_RDONLY | c.O_CLOEXEC) else 0;
-    if (fd < 0) return error.CannotOpenScript;
+    const fd = if (path) |p| try host.openScript(p.ptr) else 0;
     defer if (path != null) {
         _ = c.close(fd);
     };
     const data = try a.alloc(u8, max_input + 1);
     var used: usize = 0;
     while (used < data.len) {
-        const n = c.read(fd, data.ptr + used, data.len - used);
+        const n = std.c.read(fd, data.ptr + used, data.len - used);
         if (n < 0) {
             if (c.__errno_location().* == c.EINTR) continue;
             return error.CannotReadScript;

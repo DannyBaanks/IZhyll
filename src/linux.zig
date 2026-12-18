@@ -9,7 +9,6 @@ pub const c = @cImport({
     @cInclude("signal.h");
     @cInclude("sys/wait.h");
     @cInclude("errno.h");
-    @cInclude("fcntl.h");
     @cInclude("termios.h");
     @cInclude("readline/readline.h");
     @cInclude("readline/history.h");
@@ -26,7 +25,7 @@ pub fn env(name: [*:0]const u8) ?[:0]const u8 {
 pub fn write(fd: c_int, bytes: []const u8) void {
     var rest = bytes;
     while (rest.len != 0) {
-        const count = c.write(fd, rest.ptr, rest.len);
+        const count = std.c.write(fd, rest.ptr, rest.len);
         if (count < 0 and c.__errno_location().* == c.EINTR) continue;
         if (count <= 0) return;
         rest = rest[@intCast(count)..];
@@ -53,4 +52,17 @@ pub fn protect() !void {
     const zero: usize = 0;
     if (c.prctl(c.PR_SET_NO_NEW_PRIVS, @as(usize, 1), zero, zero, zero) != 0 or
         c.syscall(c.SYS_landlock_restrict_self, fd, zero) != 0) return error.LandlockRestrict;
+}
+
+// Keep glibc's variadic fortified fcntl wrappers out of translate-c.
+pub fn openScript(path: [*:0]const u8) !c_int {
+    const linux = std.os.linux;
+    const fd = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(fd) != .SUCCESS) return error.CannotOpenScript;
+    return @intCast(fd);
+}
+
+pub fn pipe(fds: *[2]c_int) !void {
+    const linux = std.os.linux;
+    if (linux.errno(linux.pipe2(fds, .{ .CLOEXEC = true })) != .SUCCESS) return error.Pipe;
 }

@@ -1,9 +1,10 @@
 """End-to-end diagnostics on the freshly built local binary."""
 import json
+import os
 import subprocess
 import unittest
 
-BINARY = "./zig-out/bin/izhyll"
+BINARY = os.getenv("IZHYLL_BIN", "./zig-out/bin/izhyll")
 
 
 def invoke(*args):

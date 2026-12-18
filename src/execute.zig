@@ -47,7 +47,7 @@ fn prepare(a: Allocator, words: parser.Command, status: u8) !Command {
 
 pub fn syncPwd() !void {
     var buf: [4096]u8 = undefined;
-    const cwd = c.getcwd(&buf, buf.len) orelse return error.WorkingDirectory;
+    const cwd = std.c.getcwd(&buf, buf.len) orelse return error.WorkingDirectory;
     if (c.setenv("PWD", cwd, 1) != 0) return error.Environment;
 }
 
@@ -64,7 +64,7 @@ fn builtin(a: Allocator, state: *State, args: []const [:0]const u8) !?u8 {
         const previous = args.len == 2 and eql(u8, args[1], "-");
         const target = if (args.len == 1) host.env("HOME") orelse return error.MissingHome else if (previous) host.env("OLDPWD") orelse return error.MissingOldPwd else args[1];
         var buf: [4096]u8 = undefined;
-        const old = c.getcwd(&buf, buf.len) orelse return error.WorkingDirectory;
+        const old = std.c.getcwd(&buf, buf.len) orelse return error.WorkingDirectory;
         if (c.chdir(target.ptr) != 0) {
             c.perror("izhyll: cd");
             return 1;
@@ -180,7 +180,7 @@ fn run(a: Allocator, state: *State, commands: []const Command) !u8 {
     }
     for (commands, 0..) |cmd, i| {
         var fds: [2]c_int = .{ -1, -1 };
-        if (i + 1 < commands.len and c.pipe2(&fds, c.O_CLOEXEC) != 0) return error.Pipe;
+        if (i + 1 < commands.len) try host.pipe(&fds);
         const pid = c.fork();
         if (pid == 0) {
             _ = c.signal(c.SIGINT, c.SIG_DFL);
