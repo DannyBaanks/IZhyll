@@ -160,21 +160,55 @@ def run_worker(
                     if resp.getheader("Retry-After"):
                         self.send_header("Retry-After", resp.getheader("Retry-After"))
                     self.end_headers()
+                    dropped_reasoning = 0
+                    skip_blank = False
                     while True:
                         line = resp.readline()
                         if not line:
                             break
-                        self.wfile.write(line)
+                        if skip_blank and line in (b"\n", b"\r\n"):
+                            skip_blank = False
+                            continue
+                        skip_blank = False
                         if line.startswith(b"data: {"):
                             try:
-                                u = json.loads(line[6:]).get("usage")
+                                ev = json.loads(line[6:])
+                                u = ev.get("usage")
                                 if isinstance(u, dict):
                                     with usage_lock:
                                         for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
                                             if isinstance(u.get(k), int):
                                                 usage_totals[k] += u[k]
+                                choices = ev.get("choices")
+                                if (
+                                    isinstance(choices, list)
+                                    and len(choices) == 1
+                                    and isinstance(choices[0], dict)
+                                    and choices[0].get("finish_reason") is None
+                                    and not u
+                                ):
+                                    delta = choices[0].get("delta")
+                                    if (
+                                        isinstance(delta, dict)
+                                        and not delta.get("content")
+                                        and not delta.get("tool_calls")
+                                        and (
+                                            "reasoning_content" in delta
+                                            or "reasoning" in delta
+                                            or not delta
+                                        )
+                                    ):
+                                        dropped_reasoning += 1
+                                        skip_blank = True
+                                        if dropped_reasoning % 128 == 0:
+                                            self.wfile.write(b": keepalive\n\n")
+                                            self.wfile.flush()
+                                        continue
                             except ValueError:
                                 pass
+                        self.wfile.write(line)
+                    if dropped_reasoning:
+                        print(f"[{task_name}] filtered {dropped_reasoning} reasoning SSE frames", flush=True)
                     conn.close()
                     break
                 except (BrokenPipeError, ConnectionResetError):
