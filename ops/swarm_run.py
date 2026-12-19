@@ -145,6 +145,10 @@ def run_worker(
                                 pass
                     conn.close()
                     break
+                except (BrokenPipeError, ConnectionResetError):
+                    conn.close()
+                    print(f"[{task_name}] client disconnected mid-stream", flush=True)
+                    return
                 except Exception as exc:
                     conn.close()
                     if attempt <= 2:
@@ -152,7 +156,10 @@ def run_worker(
                         time.sleep(3 * attempt)
                         continue
                     print(f"[{task_name}] relay fatal {exc!r}", flush=True)
-                    return self.send_error(502)
+                    try:
+                        return self.send_error(502)
+                    except (BrokenPipeError, ConnectionResetError):
+                        return
 
     class UnixRelayServer(socketserver.ThreadingUnixStreamServer):
         calls = 0
