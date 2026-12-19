@@ -141,6 +141,7 @@ pub fn evaluateCommand(
         }
         const prov = provAt(provenance, j);
         if (prov.has_empty_param) return deny(.empty_parameter_in_destructive, j);
+        if (prov.has_cmd_sub and prov.has_unquoted_param) return deny(.unquoted_cmd_sub_in_destructive, j);
         if (prov.has_unquoted_param) return deny(.unquoted_parameter_in_destructive, j);
         const path = normalizePath(allocator, cwd, raw) catch return deny(.invalid_target_path, j);
         defer allocator.free(path);
@@ -235,6 +236,13 @@ test "CLAUDE-INCIDENT-20261217-001" {
     const v3 = try evaluateCommand(a, scope, &wrong, &wrong_prov, "/lab");
     try std.testing.expectEqual(contracts.Decision.deny, v3.decision);
     try std.testing.expectEqual(contracts.PolicyReason.target_outside_scope, v3.reason);
+
+    // Unquoted command substitution in destructive command -> DENY
+    const cmdsub_rm = [_]contracts.Field{ f("rm"), f("-rf"), f("/lab/ISyCo Git/ZiGit") };
+    const cmdsub_prov = [_]contracts.FieldProvenance{ .{}, .{}, .{ .origin = .parameter, .has_unquoted_param = true, .has_cmd_sub = true } };
+    const v4 = try evaluateCommand(a, scope, &cmdsub_rm, &cmdsub_prov, "/lab");
+    try std.testing.expectEqual(contracts.Decision.deny, v4.decision);
+    try std.testing.expectEqual(contracts.PolicyReason.unquoted_cmd_sub_in_destructive, v4.reason);
 }
 
 test "empty parameter and wrapper env rm" {

@@ -25,10 +25,13 @@ pub fn atomsFromRaw(allocator: std.mem.Allocator, raw: []const u8) ![]PatternAto
     return atoms;
 }
 
-/// True iff any unquoted atom is an active glob metacharacter.
+/// True iff any unquoted atom is an active glob metacharacter (`*`, `?`, or a closed `[...]`).
+/// A bare `[` without a closing `]` (such as the POSIX `[` command) is literal, not a glob.
 pub fn hasActiveGlob(atoms: []const PatternAtom) bool {
-    for (atoms) |a| {
-        if (!a.quoted and (a.byte == '*' or a.byte == '?' or a.byte == '[')) return true;
+    for (atoms, 0..) |a, i| {
+        if (a.quoted) continue;
+        if (a.byte == '*' or a.byte == '?') return true;
+        if (a.byte == '[' and matchClass(atoms, i, 0) != null) return true;
     }
     return false;
 }
@@ -490,6 +493,15 @@ test "hasActiveGlob false when wildcards quoted" {
     try testing.expect(!hasActiveGlob(p));
     p[1].quoted = false;
     try testing.expect(hasActiveGlob(p));
+
+    // Bare `[` (POSIX test builtin) has no closing `]` and is NOT an active glob.
+    const bare_bracket = try atomsFromRaw(a, "[");
+    defer a.free(bare_bracket);
+    try testing.expect(!hasActiveGlob(bare_bracket));
+
+    const closed_class = try atomsFromRaw(a, "[a-z]");
+    defer a.free(closed_class);
+    try testing.expect(hasActiveGlob(closed_class));
 }
 
 test "zero match fails closed with NoGlobMatch, no leaks" {

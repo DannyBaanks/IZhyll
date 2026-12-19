@@ -160,7 +160,7 @@ fn session(a: std.mem.Allocator, args: []const [:0]const u8) !u8 {
             return 0;
         }
         if (eql(u8, arg, "--version")) {
-            host.write(1, "IZhyll 0.2.0-dev (Linux, Landlock, Provenance Policy)\n");
+            host.write(1, "IZhyll 0.3.0-dev (Linux, Landlock, Provenance Policy, Bloque B)\n");
             return 0;
         }
         if (eql(u8, arg, "--readonly")) {
@@ -314,9 +314,13 @@ pub fn start(a: std.mem.Allocator, args: []const [:0]const u8) u8 {
 }
 
 test {
-    _ = @import("parse.zig");
     _ = @import("policy.zig");
     _ = @import("vars.zig");
     _ = @import("sandbox.zig");
     _ = @import("receipt.zig");
+    _ = @import("glob.zig");
+    _ = @import("arith.zig");
+    _ = @import("cmdsub.zig");
+    _ = @import("test_expr.zig");
+    _ = @import("script.zig");
 }

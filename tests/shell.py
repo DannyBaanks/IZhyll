@@ -62,7 +62,7 @@ class Execution(unittest.TestCase):
         self.assertEqual(invoke("-c", "export H=''; printf '<%s>\\n' $H").stdout, b"<>\n")
 
     def test_preflight(self):
-        for bad in ["|", "||", "&&", ">", "&", "'broken", "$(pwd)", "*", "a; ;b"]:
+        for bad in ["|", "||", "&&", ">", "&", "'broken", "$(unclosed", "$((1 +", "`pwd`", "if true; then", "a; ;b"]:
             with self.subTest(bad=bad):
                 self.assertEqual(invoke("-c", "echo bad; echo " + bad, code=2).stdout, b"")
         self.assertEqual(invoke(data=b"echo bad\n\x00", code=2).stdout, b"")
@@ -245,6 +245,144 @@ class WorkspaceAndPolicy(unittest.TestCase):
             # First two commands from run 1 form a valid 2-entry chain in that session.
             lines = raw.strip().splitlines()
             self.assertEqual(len(lines), 3)
+
+
+class BloqueB(unittest.TestCase):
+    def test_safe_globbing_and_provenance(self):
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            (ws / "b.zig").write_text("b")
+            (ws / "a.zig").write_text("a")
+            (ws / ".secret.zig").write_text("s")
+            (ws / "ISyCo Git").mkdir()
+            (ws / "ISyCo Git" / "note.md").write_text("n")
+
+            # Unquoted *.zig sorts and skips dotfiles.
+            res = invoke("-c", "printf '<%s>\\n' *.zig", cwd=ws)
+            self.assertEqual(res.stdout.decode().splitlines(), ["<a.zig>", "<b.zig>"])
+
+            # Quoted wildcards and variables containing '*' NEVER glob!
+            res2 = invoke("-c", "PAT='*.zig'; printf '<%s>\\n' \"*.zig\" $PAT", cwd=ws)
+            self.assertEqual(res2.stdout.decode().splitlines(), ["<*.zig>", "<*.zig>"])
+
+            # Mixed quoted dir with space + unquoted wildcard.
+            res3 = invoke("-c", 'printf "<%s>\\n" "ISyCo Git"/*.md', cwd=ws)
+            self.assertEqual(res3.stdout.decode().splitlines(), ["<ISyCo Git/note.md>"])
+
+            # Zero matches fail closed with NoGlobMatch (exit 2).
+            res4 = invoke("-c", "echo *.doesnotexist", code=2, cwd=ws)
+            self.assertIn(b"NoGlobMatch", res4.stderr)
+
+    def test_checked_arithmetic(self):
+        cmd = (
+            "X=6; Y=7; "
+            "echo $((X * Y)) $((1 + 2 * 3)) $((0x10 + 010)) "
+            "$((0 && (1 / 0))) $((1 || (1 / 0))) $((X < Y ? 100 : 200))"
+        )
+        res = invoke("-c", cmd)
+        self.assertEqual(res.stdout.decode().strip(), "42 7 24 0 1 100")
+
+        invoke("-c", "echo $((1 / 0))", code=2)
+        invoke("-c", "echo $((9223372036854775807 + 1))", code=2)
+        invoke("-c", "echo $((UNSET_VAR + 1))", code=2)
+
+    def test_command_substitution_and_landlock_inheritance(self):
+        # Single-field (no word splitting) + trailing newline stripping + nesting.
+        cmd = "OUT=$(printf 'ISyCo Git\\n\\n'); printf '<%s>\\n' $OUT \"$(echo $(printf ok))\""
+        res = invoke("-c", cmd)
+        self.assertEqual(res.stdout.decode().splitlines(), ["<ISyCo Git>", "<ok>"])
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "ws"
+            outside = Path(td) / "outside"
+            ws.mkdir()
+            outside.mkdir()
+            victim = ws / "victim.txt"
+            victim.write_text("keep")
+
+            # Command substitution inherits Landlock (cannot write in readonly).
+            res_ll = invoke(
+                "-c",
+                f'X=$(python3 -I -B -c "import os,errno\ntry: open({str(victim)!r}, \'w\')\nexcept PermissionError as e: print(e.errno == errno.EACCES)"); echo "$X"',
+                cwd=ws,
+            )
+            self.assertEqual(res_ll.stdout.decode().strip(), "True")
+
+            # Unquoted $(...) in rm is DENIED by provenance policy even inside workspace_dev!
+            res_unq = invoke(
+                "--workspace-dev", str(ws),
+                "-c", f"rm -f $(echo {victim})",
+                code=126,
+                cwd=ws,
+            )
+            self.assertIn(b"unquoted_cmd_sub_in_destructive", res_unq.stderr)
+            self.assertTrue(victim.exists())
+
+            # Quoted "$(...)" pointing inside workspace_dev is ALLOWED.
+            invoke(
+                "--workspace-dev", str(ws),
+                "-c", f'rm -f "$(echo {victim})"',
+                code=0,
+                cwd=ws,
+            )
+            self.assertFalse(victim.exists())
+
+    def test_control_flow_functions_and_test_builtin(self):
+        script_src = """
+        greet() {
+            echo "hola:$1:$#"
+            return 3
+        }
+        greet "ISyCo Git"
+        echo "rc=$?"
+
+        N=0
+        SUM=0
+        while [ "$N" -lt 5 ]; do
+            N=$((N + 1))
+            if [ "$N" -eq 3 ]; then
+                continue
+            fi
+            SUM=$((SUM + N))
+        done
+        echo "sum=$SUM"
+
+        for item in "ISyCo Git" alpha beta; do
+            case "$item" in
+                "ISyCo Git") echo "space-ok" ;;
+                a*) echo "starts-a:$item" ;;
+                *) echo "other:$item" ;;
+            esac
+        done
+
+        if ! false; then
+            echo "neg-ok"
+        fi
+        """
+        res = invoke("-c", script_src)
+        self.assertEqual(
+            res.stdout.decode().splitlines(),
+            [
+                "hola:ISyCo Git:1",
+                "rc=3",
+                "sum=12",
+                "space-ok",
+                "starts-a:alpha",
+                "other:beta",
+                "neg-ok",
+            ],
+        )
+
+    def test_compound_pipelines_and_redirections(self):
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            cmd = (
+                "for x in uno dos; do echo \"$x\"; done | tr a-z A-Z > out.txt && "
+                "{ echo three; } >> out.txt && "
+                "cat out.txt"
+            )
+            res = invoke("--workspace", str(ws), "-c", cmd, cwd=ws)
+            self.assertEqual(res.stdout.decode().splitlines(), ["UNO", "DOS", "three"])
 
 
 class Terminal(unittest.TestCase):

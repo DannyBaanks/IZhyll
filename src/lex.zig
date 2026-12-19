@@ -222,6 +222,7 @@ pub const Lexer = struct {
                 if (c == '{') depth += 1 else if (c == '}') depth -= 1;
                 self.pos += 1;
             }
+            if (depth > 0) return Error.UnclosedExpansion;
             return;
         }
         if (next_ch == '(') {

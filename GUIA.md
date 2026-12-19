@@ -24,9 +24,25 @@ receipts: seq=0 head=0000000000000000
 ```
 
 Builtins disponibles:
-- `cd [dir|-]`, `pwd`, `echo [-n]`, `true`, `false`, `history`, `help`, `exit [0..255]`
+- `cd [dir|-]`, `pwd`, `echo [-n]`, `test` / `[ ... ]`, `true`, `false`, `return [code]`, `break [n]`, `continue [n]`, `history`, `help`, `exit [0..255]`
 - `export K[=V] ...`, `unset K ...`, asignaciones locales `X='ISyCo Git'` y temporales por comando `FOO=bar cmd`
 - `workspace` / `policy`: muestra el modo activo, las raíces autorizadas y la cabeza de la cadena de recibos
+
+## Control de flujo, globbing seguro, aritmética y `$(...)` (Bloque B)
+
+```bash
+izhyll --workspace . -c '
+  for f in src/*.zig; do
+    if [ -s "$f" ]; then echo "$f"; fi
+  done | wc -l
+'
+izhyll -c 'X=6; Y=7; echo $((X * Y)) "$(printf "ISyCo Git")"'
+```
+
+- **Globbing seguro con procedencia (`*`, `?`, `[a-z]`, `[!a-z]`)**: solo expande comodines sin comillas escritos literalmente; jamás hace globbing sobre el contenido de `$VAR` ni sobre cadenas citadas, ordena determinísticamente y falla cerrado (`NoGlobMatch`) si hay 0 coincidencias.
+- **Aritmética entera verificada (`$((...))`)**: precedencia C/POSIX con chequeo de overflow, división entre cero y short-circuit (`0 && (1/0)` → `0`).
+- **Sustitución de comandos (`$(...)`)**: hereda Landlock en el hijo, nunca aplica *word-splitting*, recorta `\n` finales y rechaza `rm -rf $(...)` sin comillas (`unquoted_cmd_sub_in_destructive`).
+- **Control de flujo y funciones**: `if`/`elif`/`else`/`fi`, `for`/`in`/`do`/`done`, `while`/`until`, `case`/`in`/`esac`, `{ ...; }`, `! pipeline`, funciones `f() { ...; }` con `$1..$9`, `$#`, `return`, `break`, `continue` y redirecciones en bloques compuestos.
 
 ## Redirecciones y expansiones seguras
 
@@ -56,7 +72,7 @@ izhyll --preview-argv printf '%s\n' 'ISyCo Git' '$H' ''
 izhyll --lex 'cat <in >out 2>&1 | wc'
 ```
 
-## Límites actuales (pendientes para Bloques B, C y D)
+## Límites actuales (pendientes para Bloques C y D)
 
-- Faltan globbing seguro (`*.zig`), sustitución de comandos `$(...)`, estructuras compuestas (`if/for/while/case`, funciones), control de trabajos (`&`, `Ctrl-Z`, `fg/bg/jobs`) y el modo JSONL `izhyll --agent`.
+- Faltan control de trabajos (`&`, `Ctrl-Z`, `fg/bg/jobs`), el modo JSONL `izhyll --agent` y funciones de recuperación/dataflow.
 - Landlock no aísla red, IPC ni metadatos de archivos; usa solo programas de confianza y mantén `/bin/bash` como shell de login.

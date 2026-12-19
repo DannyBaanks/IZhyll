@@ -116,13 +116,35 @@ const Parser = struct {
         return self.input[t.start..t.end];
     }
 
+    fn checkWord(word: []const u8) Error!void {
+        var quote: u8 = 0;
+        var i: usize = 0;
+        while (i < word.len) {
+            const c = word[i];
+            i += 1;
+            if (quote == c) {
+                quote = 0;
+            } else if (quote == 0 and (c == '\'' or c == '"')) {
+                quote = c;
+            } else if (quote != '\'' and c == '\\') {
+                if (i < word.len) i += 1;
+            } else if (quote != '\'' and c == '`') {
+                return error.UnsupportedOperator;
+            }
+        }
+    }
+
     fn rawNext(self: *Parser) Error!?lex.Token {
         while (self.lx.pos < self.input.len and
             (self.input[self.lx.pos] == ' ' or self.input[self.lx.pos] == '\t')) self.lx.pos += 1;
         if (self.lx.pos < self.input.len and self.input[self.lx.pos] == '#') {
             self.lx.pos = std.mem.indexOfScalarPos(u8, self.input, self.lx.pos, '\n') orelse self.input.len;
         }
-        return try self.lx.next();
+        const tok = try self.lx.next();
+        if (tok) |t| {
+            if (t.kind == .word) try checkWord(self.textOf(t));
+        }
+        return tok;
     }
 
     fn peekN(self: *Parser, i: usize) Error!?lex.Token {
