@@ -16,6 +16,7 @@ pub const FieldProvenance = struct {
     has_unquoted_param: bool = false,
     has_empty_param: bool = false,
     has_glob: bool = false,
+    has_cmd_sub: bool = false,
 };
 
 pub const Decision = enum { pending, deny, allow };
@@ -57,6 +58,7 @@ pub const PolicyReason = enum {
     allowed,
     destructive_denied_in_readonly,
     unquoted_parameter_in_destructive,
+    unquoted_cmd_sub_in_destructive,
     empty_parameter_in_destructive,
     target_outside_scope,
     protected_ancestor_target,

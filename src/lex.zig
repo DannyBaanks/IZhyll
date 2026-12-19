@@ -26,6 +26,12 @@ pub const Kind = enum {
     and_and,
     /// `;`
     semicolon,
+    /// `;;`
+    double_semicolon,
+    /// `(`
+    lparen,
+    /// `)`
+    rparen,
     /// `\n`
     newline,
     /// `<`
@@ -54,6 +60,7 @@ pub const Error = error{
     EmbeddedNul,
     DanglingEscape,
     UnclosedQuote,
+    UnclosedExpansion,
     UnsupportedOperator,
 };
 
@@ -87,8 +94,20 @@ pub const Lexer = struct {
                 return Token{ .kind = .newline, .start = start, .end = self.pos };
             },
             ';' => {
+                if (self.peek(1) == ';') {
+                    self.pos += 2;
+                    return Token{ .kind = .double_semicolon, .start = start, .end = self.pos };
+                }
                 self.pos += 1;
                 return Token{ .kind = .semicolon, .start = start, .end = self.pos };
+            },
+            '(' => {
+                self.pos += 1;
+                return Token{ .kind = .lparen, .start = start, .end = self.pos };
+            },
+            ')' => {
+                self.pos += 1;
+                return Token{ .kind = .rparen, .start = start, .end = self.pos };
             },
             '<' => {
                 if (self.peek(1) == '<' or self.peek(1) == '&' or self.peek(1) == '>') {
@@ -133,7 +152,7 @@ pub const Lexer = struct {
 
     fn isDelimiter(b: u8) bool {
         return switch (b) {
-            0, ' ', '\t', '\n', '|', '&', ';', '<', '>' => true,
+            0, ' ', '\t', '\n', '|', '&', ';', '<', '>', '(', ')' => true,
             else => false,
         };
     }
@@ -152,6 +171,113 @@ pub const Lexer = struct {
         }
     }
 
+    fn scanSingleQuoted(self: *Lexer) Error!void {
+        self.pos += 1;
+        while (true) {
+            if (self.pos >= self.input.len) return Error.UnclosedQuote;
+            const c = self.input[self.pos];
+            if (c == 0) return Error.EmbeddedNul;
+            self.pos += 1;
+            if (c == '\'') return;
+        }
+    }
+
+    fn scanDoubleQuoted(self: *Lexer) Error!void {
+        self.pos += 1;
+        while (true) {
+            if (self.pos >= self.input.len) return Error.UnclosedQuote;
+            const c = self.input[self.pos];
+            if (c == 0) return Error.EmbeddedNul;
+            if (c == '\\') {
+                if (self.pos + 1 >= self.input.len) return Error.DanglingEscape;
+                if (self.input[self.pos + 1] == 0) return Error.EmbeddedNul;
+                self.pos += 2;
+                continue;
+            }
+            if (c == '$') {
+                try self.scanDollar();
+                continue;
+            }
+            self.pos += 1;
+            if (c == '"') return;
+        }
+    }
+
+    fn scanDollar(self: *Lexer) Error!void {
+        self.pos += 1;
+        if (self.pos >= self.input.len) return;
+        const next_ch = self.input[self.pos];
+        if (next_ch == '{') {
+            self.pos += 1;
+            var depth: usize = 1;
+            while (depth > 0 and self.pos < self.input.len) {
+                const c = self.input[self.pos];
+                if (c == 0) return Error.EmbeddedNul;
+                if (c == '\\') {
+                    if (self.pos + 1 >= self.input.len) return Error.DanglingEscape;
+                    if (self.input[self.pos + 1] == 0) return Error.EmbeddedNul;
+                    self.pos += 2;
+                    continue;
+                }
+                if (c == '{') depth += 1 else if (c == '}') depth -= 1;
+                self.pos += 1;
+            }
+            return;
+        }
+        if (next_ch == '(') {
+            if (self.pos + 1 < self.input.len and self.input[self.pos + 1] == '(') {
+                // Arithmetic expansion `$(( ... ))`
+                self.pos += 2;
+                var paren_depth: usize = 0;
+                while (self.pos < self.input.len) {
+                    const c = self.input[self.pos];
+                    if (c == 0) return Error.EmbeddedNul;
+                    if (c == '(') {
+                        paren_depth += 1;
+                        self.pos += 1;
+                    } else if (c == ')') {
+                        if (paren_depth == 0 and self.pos + 1 < self.input.len and self.input[self.pos + 1] == ')') {
+                            self.pos += 2;
+                            return;
+                        }
+                        if (paren_depth > 0) paren_depth -= 1;
+                        self.pos += 1;
+                    } else {
+                        self.pos += 1;
+                    }
+                }
+                return Error.UnclosedExpansion;
+            }
+            // Command substitution `$( ... )`
+            self.pos += 1;
+            var depth: usize = 1;
+            while (depth > 0) {
+                if (self.pos >= self.input.len) return Error.UnclosedExpansion;
+                const c = self.input[self.pos];
+                switch (c) {
+                    0 => return Error.EmbeddedNul,
+                    '\\' => {
+                        if (self.pos + 1 >= self.input.len) return Error.DanglingEscape;
+                        if (self.input[self.pos + 1] == 0) return Error.EmbeddedNul;
+                        self.pos += 2;
+                    },
+                    '\'' => try self.scanSingleQuoted(),
+                    '"' => try self.scanDoubleQuoted(),
+                    '$' => try self.scanDollar(),
+                    '(' => {
+                        depth += 1;
+                        self.pos += 1;
+                    },
+                    ')' => {
+                        depth -= 1;
+                        self.pos += 1;
+                    },
+                    else => self.pos += 1,
+                }
+            }
+        }
+    }
+
     fn scanWord(self: *Lexer) Error!Token {
         const start = self.pos;
         while (self.pos < self.input.len) {
@@ -159,57 +285,15 @@ pub const Lexer = struct {
             switch (b) {
                 0 => return Error.EmbeddedNul,
                 ' ', '\t', '\n' => break,
-                '|', '&', ';', '<', '>' => break,
+                '|', '&', ';', '<', '>', '(', ')' => break,
                 '\\' => {
                     if (self.pos + 1 >= self.input.len) return Error.DanglingEscape;
                     if (self.input[self.pos + 1] == 0) return Error.EmbeddedNul;
                     self.pos += 2;
                 },
-                '\'' => {
-                    self.pos += 1;
-                    while (true) {
-                        if (self.pos >= self.input.len) return Error.UnclosedQuote;
-                        const c = self.input[self.pos];
-                        if (c == 0) return Error.EmbeddedNul;
-                        self.pos += 1;
-                        if (c == '\'') break;
-                    }
-                },
-                '"' => {
-                    self.pos += 1;
-                    while (true) {
-                        if (self.pos >= self.input.len) return Error.UnclosedQuote;
-                        const c = self.input[self.pos];
-                        if (c == 0) return Error.EmbeddedNul;
-                        if (c == '\\') {
-                            if (self.pos + 1 >= self.input.len) return Error.DanglingEscape;
-                            if (self.input[self.pos + 1] == 0) return Error.EmbeddedNul;
-                            self.pos += 2;
-                            continue;
-                        }
-                        self.pos += 1;
-                        if (c == '"') break;
-                    }
-                },
-                '$' => {
-                    self.pos += 1;
-                    if (self.pos < self.input.len and self.input[self.pos] == '{') {
-                        self.pos += 1;
-                        var depth: usize = 1;
-                        while (depth > 0 and self.pos < self.input.len) {
-                            const c = self.input[self.pos];
-                            if (c == 0) return Error.EmbeddedNul;
-                            if (c == '\\') {
-                                if (self.pos + 1 >= self.input.len) return Error.DanglingEscape;
-                                if (self.input[self.pos + 1] == 0) return Error.EmbeddedNul;
-                                self.pos += 2;
-                                continue;
-                            }
-                            if (c == '{') depth += 1 else if (c == '}') depth -= 1;
-                            self.pos += 1;
-                        }
-                    }
-                },
+                '\'' => try self.scanSingleQuoted(),
+                '"' => try self.scanDoubleQuoted(),
+                '$' => try self.scanDollar(),
                 else => self.pos += 1,
             }
         }
@@ -350,4 +434,21 @@ test "empty input yields no tokens" {
     var buf: [1]Token = undefined;
     try testing.expectEqual(@as(usize, 0), (try lexAll("", &buf)).len);
     try testing.expectEqual(@as(usize, 0), (try lexAll(" \t", &buf)).len);
+}
+
+test "bloque b tokens: cmdsub, arith, parens, double semicolon" {
+    try expectWord("$(echo \"a b\")", 0, 13);
+    try expectWord("\"$(echo \"hi)\")\"", 0, 15);
+    try expectWord("$((1 + (2 * 3)))", 0, 16);
+    var buf: [24]Token = undefined;
+    const input = "f() { case $x in a|b) echo ok;; esac; }";
+    const toks = try lexAll(input, &buf);
+    try testing.expectEqual(@as(usize, 17), toks.len);
+    try testing.expectEqual(Kind.word, toks[0].kind);
+    try testing.expectEqual(Kind.lparen, toks[1].kind);
+    try testing.expectEqual(Kind.rparen, toks[2].kind);
+    try testing.expectEqual(Kind.rparen, toks[10].kind);
+    try testing.expectEqual(Kind.double_semicolon, toks[13].kind);
+    try expectError("$(echo unclosed", Error.UnclosedExpansion);
+    try expectError("$((1 + 2)", Error.UnclosedExpansion);
 }
