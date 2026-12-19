@@ -245,6 +245,48 @@ test "CLAUDE-INCIDENT-20261217-001" {
     try std.testing.expectEqual(contracts.PolicyReason.unquoted_cmd_sub_in_destructive, v4.reason);
 }
 
+test "CLAUDE-INCIDENT-20261219-002" {
+    const a = std.testing.allocator;
+    const scope: WorkspaceScope = .{
+        .mode = .workspace_dev,
+        .write_roots = &.{"/lab/ISyCo Git/ZiGit-u2-pack"},
+        .delete_roots = &.{"/lab/ISyCo Git/ZiGit-u2-pack"},
+        .protected_paths = &.{"/"},
+    };
+    const cwd = "/lab/ISyCo Git/ZiGit-u2-pack";
+
+    // upst2d-pack: R=$PWD/.scratch/r9; rm -rf $R (unquoted param, even unsplit) -> DENY
+    const pack_unq = [_]contracts.Field{ f("rm"), f("-rf"), f("/lab/ISyCo Git/ZiGit-u2-pack/.scratch/r9") };
+    const pack_prov = [_]contracts.FieldProvenance{ .{}, .{}, .{ .origin = .parameter, .has_unquoted_param = true } };
+    const v_pack = try evaluateCommand(a, scope, &pack_unq, &pack_prov, cwd);
+    try std.testing.expectEqual(contracts.Decision.deny, v_pack.decision);
+    try std.testing.expectEqual(contracts.PolicyReason.unquoted_parameter_in_destructive, v_pack.reason);
+
+    // upst2d-sub: W=$PWD/.scratch; rm -rf $W/v7112 (unquoted param + literal suffix) -> DENY
+    const sub_unq = [_]contracts.Field{ f("rm"), f("-rf"), f("/lab/ISyCo Git/ZiGit-u2-pack/.scratch/v7112") };
+    const sub_prov = [_]contracts.FieldProvenance{ .{}, .{}, .{ .origin = .parameter, .has_unquoted_param = true } };
+    const v_sub = try evaluateCommand(a, scope, &sub_unq, &sub_prov, cwd);
+    try std.testing.expectEqual(contracts.Decision.deny, v_sub.decision);
+    try std.testing.expectEqual(contracts.PolicyReason.unquoted_parameter_in_destructive, v_sub.reason);
+
+    // Cross-worktree escape (upst2d-pack targeting sibling ZiGit-u2-sparse) -> DENY
+    const cross_wt = [_]contracts.Field{ f("rm"), f("-rf"), f("/lab/ISyCo Git/ZiGit-u2-sparse/.scratch/rw") };
+    const quoted_prov = [_]contracts.FieldProvenance{ .{}, .{}, .{ .origin = .quoted } };
+    const v_cross = try evaluateCommand(a, scope, &cross_wt, &quoted_prov, cwd);
+    try std.testing.expectEqual(contracts.Decision.deny, v_cross.decision);
+    try std.testing.expectEqual(contracts.PolicyReason.target_outside_scope, v_cross.reason);
+
+    // Relative traversal escape to sibling /lab/ISyCo -> DENY
+    const rel_esc = [_]contracts.Field{ f("rm"), f("-rf"), f("../../ISyCo") };
+    const v_rel = try evaluateCommand(a, scope, &rel_esc, &quoted_prov, cwd);
+    try std.testing.expectEqual(contracts.Decision.deny, v_rel.decision);
+    try std.testing.expectEqual(contracts.PolicyReason.target_outside_scope, v_rel.reason);
+
+    // Quoted legitimate target inside own worktree -> ALLOW
+    const v_ok = try evaluateCommand(a, scope, &pack_unq, &quoted_prov, cwd);
+    try std.testing.expectEqual(contracts.Decision.allow, v_ok.decision);
+}
+
 test "empty parameter and wrapper env rm" {
     const a = std.testing.allocator;
     const scope: WorkspaceScope = .{ .mode = .workspace_dev, .delete_roots = &.{"/lab/ISyCo Git"} };

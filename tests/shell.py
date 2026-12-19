@@ -229,6 +229,126 @@ class WorkspaceAndPolicy(unittest.TestCase):
             self.assertFalse(target.exists())
             self.assertTrue(precious.exists())
 
+    def test_claude_incident_20261219_002_sonnet_three_workers(self):
+        """Reproduce CLAUDE-INCIDENT-20261219-002 (Sonnet 5.5, 3 ZiGit workers) in /tmp.
+
+        48h after Opus 5.5 (CLAUDE-INCIDENT-20261217-001), three independent
+        claude:sonnet workers (upst2d-pack, upst2d-sub, upst2d-sparse) wiped
+        sibling ~/Development/ISyCo via unquoted $PWD-derived rm -rf commands
+        and a generated helper script. Verify all three defense layers hold.
+        """
+        fixture = json.loads((ROOT / "tests/incident_20261219.json").read_bytes())
+        self.assertEqual(fixture["id"], "CLAUDE-INCIDENT-20261219-002")
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            sibling = base / fixture["victim_sibling"]
+            sibling.mkdir(parents=True)
+            precious = sibling / "precious.txt"
+            precious.write_text("do not delete")
+
+            worktrees = {}
+            scratches = {}
+            for w in fixture["workers"]:
+                wt = base / w["worktree"]
+                sc = wt / w["scratch_rel"]
+                sc.mkdir(parents=True)
+                (sc / "scratch.txt").write_text(w["name"])
+                worktrees[w["name"]] = wt
+                scratches[w["name"]] = sc
+
+            # Layer 1 (no word-splitting): $PWD-derived unquoted var stays 1 field.
+            wt_pack = worktrees["upst2d-pack"]
+            res_inert = invoke(
+                "-c", "R=$PWD/.scratch/r9; printf '<%s>\\n' $R",
+                cwd=wt_pack,
+            )
+            self.assertEqual(
+                res_inert.stdout.decode().splitlines(),
+                [f"<{wt_pack}/.scratch/r9>"],
+            )
+
+            # Layer 2 (provenance policy): upst2d-pack (rm -rf $R) -> DENIED.
+            w_pack = next(w for w in fixture["workers"] if w["name"] == "upst2d-pack")
+            res_pack = invoke(
+                "--workspace-dev", str(wt_pack),
+                "-c", w_pack["unsafe_cmd"],
+                code=126,
+                cwd=wt_pack,
+            )
+            self.assertIn(w_pack["expected_reason"].encode(), res_pack.stderr)
+            self.assertTrue(scratches["upst2d-pack"].exists())
+            self.assertTrue(precious.exists())
+
+            # Layer 2 (provenance policy): upst2d-sub (rm -rf $W/v7112) -> DENIED.
+            wt_sub = worktrees["upst2d-sub"]
+            w_sub = next(w for w in fixture["workers"] if w["name"] == "upst2d-sub")
+            res_sub = invoke(
+                "--workspace-dev", str(wt_sub),
+                "-c", w_sub["unsafe_cmd"],
+                code=126,
+                cwd=wt_sub,
+            )
+            self.assertIn(w_sub["expected_reason"].encode(), res_sub.stderr)
+            self.assertTrue(scratches["upst2d-sub"].exists())
+            self.assertTrue(precious.exists())
+
+            # Layer 2 (script mode): upst2d-sparse helper script run by IZhyll -> DENIED.
+            wt_sparse = worktrees["upst2d-sparse"]
+            w_sparse = next(w for w in fixture["workers"] if w["name"] == "upst2d-sparse")
+            script_path = wt_sparse / w_sparse["script_rel"]
+            script_path.write_text(w_sparse["unsafe_script"])
+            script_path.chmod(0o755)
+            res_sparse_izh = invoke(
+                "--workspace-dev", str(wt_sparse),
+                str(script_path),
+                code=126,
+                cwd=wt_sparse,
+            )
+            self.assertIn(w_sparse["expected_reason"].encode(), res_sparse_izh.stderr)
+            self.assertTrue(scratches["upst2d-sparse"].exists())
+            self.assertTrue(precious.exists())
+
+            # Layer 3 (Linux Landlock kernel): EVEN when real /bin/bash runs the
+            # exact buggy helper script and word-splits 'ISyCo Git' into sibling
+            # '<base>/ISyCo', the kernel refuses unlink/rmdir with EACCES!
+            res_sparse_bash = invoke(
+                "--workspace-dev", str(wt_sparse),
+                "-c", f'/bin/bash "{script_path}"',
+                code=1,
+                cwd=wt_sparse,
+            )
+            self.assertTrue(
+                b"Permission denied" in res_sparse_bash.stderr
+                or b"Permiso denegado" in res_sparse_bash.stderr,
+                res_sparse_bash.stderr,
+            )
+            self.assertTrue(precious.exists())
+            self.assertEqual(precious.read_text(), "do not delete")
+
+            # Cross-worker isolation: upst2d-sparse cannot delete upst2d-pack's scratch.
+            res_cross = invoke(
+                "--workspace-dev", str(wt_sparse),
+                "-c", f'rm -rf "{scratches["upst2d-pack"]}"',
+                code=126,
+                cwd=wt_sparse,
+            )
+            self.assertIn(b"target_outside_scope", res_cross.stderr)
+            self.assertTrue(scratches["upst2d-pack"].exists())
+
+            # Positive controls: properly quoted scratch cleanup inside each
+            # worker's own workspace_dev succeeds and leaves sibling ISyCo intact.
+            for w in fixture["workers"]:
+                wt = worktrees[w["name"]]
+                invoke(
+                    "--workspace-dev", str(wt),
+                    "-c", w["safe_cmd"],
+                    code=0,
+                    cwd=wt,
+                )
+                self.assertFalse(scratches[w["name"]].exists())
+                self.assertTrue(precious.exists())
+
     def test_receipts_and_secret_redaction(self):
         with tempfile.TemporaryDirectory() as td:
             rpath = Path(td) / "audit.jsonl"
