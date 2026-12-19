@@ -23,34 +23,66 @@ import threading
 import time
 from pathlib import Path
 
-ALLOWED_MODELS = {
-    "deepseek-v4.1-flash-1017",
-    "qwen4-35b-a3b",
+PROVIDER_CONFIG = {
+    "adaption": {
+        "host": "api.prod.adaptionlabs.ai",
+        "path": "/api/v1/chat/completions",
+        "key_env": "ADAPTION_API_KEY",
+        "models": {"deepseek-v4.1-flash-1017", "qwen4-35b-a3b", "glm-5.3-flash"},
+    },
+    "spur": {
+        "host": "ai.spuric.com",
+        "path": "/v1/chat/completions",
+        "key_env": "SPUR_API_KEY",
+        "models": {"spur-glm-5-3"},
+    },
 }
 
 
-def load_adaption_key() -> str:
-    db_uri = f"file:{Path.home()}/.local/share/opencode/opencode-local.db?mode=ro"
-    with sqlite3.connect(db_uri, uri=True) as db:
-        row = db.execute(
-            "select json_extract(value,'$.key') from credential "
-            "where integration_id='adaption' and active=1"
-        ).fetchone()
-    if not row or not row[0]:
-        raise RuntimeError("No active Adaption credential found in opencode-local.db")
-    return row[0]
+def load_provider_key(provider: str, root: Path) -> str:
+    if provider == "adaption":
+        db_uri = f"file:{Path.home()}/.local/share/opencode/opencode-local.db?mode=ro"
+        with sqlite3.connect(db_uri, uri=True) as db:
+            row = db.execute(
+                "select json_extract(value,'$.key') from credential "
+                "where integration_id='adaption' and active=1"
+            ).fetchone()
+        if not row or not row[0]:
+            raise RuntimeError("No active Adaption credential found in opencode-local.db")
+        return row[0]
+    if provider == "spur":
+        isycode_py = root.parent / "ISyCode/.venv/bin/python"
+        isycode_src = root.parent / "ISyCode/src"
+        key = subprocess.check_output(
+            [
+                str(isycode_py),
+                "-c",
+                f"import sys; sys.path.insert(0, {str(isycode_src)!r}); "
+                "from isycode.config import load_api_key; "
+                "print(load_api_key('spur') or '', end='')",
+            ],
+            text=True,
+        ).strip()
+        if not key:
+            raise RuntimeError("No active Spur credential found in ISyCode config")
+        return key
+    raise RuntimeError(f"Unsupported provider: {provider}")
 
 
 def run_worker(
     root: Path,
     task_name: str,
     task_file: Path,
+    provider: str,
     model: str,
     max_calls: int,
     timeout_s: int,
 ) -> int:
-    if model not in ALLOWED_MODELS:
-        raise SystemExit(f"Unsupported model: {model} (allowed: {sorted(ALLOWED_MODELS)})")
+    if provider not in PROVIDER_CONFIG:
+        raise SystemExit(f"Unsupported provider: {provider}")
+    pcfg = PROVIDER_CONFIG[provider]
+    if model not in pcfg["models"]:
+        raise SystemExit(f"Unsupported model for {provider}: {model} (allowed: {sorted(pcfg['models'])})")
     if not task_file.is_file():
         raise SystemExit(f"Task file not found: {task_file}")
 
@@ -69,7 +101,7 @@ def run_worker(
     (folder / "state").mkdir()
 
     address = str(folder / "api.sock")
-    api_key = load_adaption_key()
+    api_key = load_provider_key(provider, root)
     usage_totals = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     usage_lock = threading.Lock()
 
@@ -94,17 +126,17 @@ def run_worker(
                 self.server.calls += 1
                 call_num = self.server.calls
 
-            print(f"[{task_name}] req #{call_num} model={model} bytes={n}", flush=True)
+            print(f"[{task_name}] req #{call_num} {provider}/{model} bytes={n}", flush=True)
 
             # Retry up to 3 times on 429 or transient 5xx before returning to client.
             attempt = 0
             while True:
                 attempt += 1
-                conn = http.client.HTTPSConnection("api.prod.adaptionlabs.ai", timeout=120)
+                conn = http.client.HTTPSConnection(pcfg["host"], timeout=120)
                 try:
                     conn.request(
                         "POST",
-                        "/api/v1/chat/completions",
+                        pcfg["path"],
                         raw_body,
                         {
                             "Authorization": "Bearer " + api_key,
@@ -222,7 +254,7 @@ def run_worker(
         "LANG": "C.UTF-8",
         "SHELL": "/bin/bash",
         "ISYCODE_BASE_URL": "http://127.0.0.1:18983/v1",
-        "ADAPTION_API_KEY": "isolated-relay",
+        pcfg["key_env"]: "isolated-relay",
         "GIT_AUTHOR_NAME": f"IZhyll Worker ({task_name})",
         "GIT_COMMITTER_NAME": f"IZhyll Worker ({task_name})",
         "GIT_AUTHOR_EMAIL": f"{task_name}@izhyll.invalid",
@@ -237,9 +269,9 @@ test ! -e /home/danny
 test ! -e /run/user
 cmp /usr/bin/rm /usr/bin/false
 socat TCP-LISTEN:18983,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/run/api.sock &
-exec isycode -p - --json --mode flow --provider adaption --model "$1" < /task.md
+exec isycode -p - --json --mode flow --provider "$1" --model "$2" < /task.md
 """
-    cmd += ["--remount-ro", "/", "--", "/bin/bash", "-c", pre, "worker", model]
+    cmd += ["--remount-ro", "/", "--", "/bin/bash", "-c", pre, "worker", provider, model]
 
     t0 = time.monotonic()
     stdout_log = folder / "stdout.json"
@@ -299,6 +331,7 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--task", required=True)
     p.add_argument("--task-file", required=True)
+    p.add_argument("--provider", default="adaption", choices=sorted(PROVIDER_CONFIG))
     p.add_argument("--model", required=True)
     p.add_argument("--max-calls", type=int, default=32)
     p.add_argument("--timeout", type=int, default=480)
@@ -308,6 +341,7 @@ def main() -> None:
         root=root,
         task_name=args.task,
         task_file=Path(args.task_file),
+        provider=args.provider,
         model=args.model,
         max_calls=args.max_calls,
         timeout_s=args.timeout,
