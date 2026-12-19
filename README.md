@@ -2,29 +2,37 @@
 
 **Execute fast. Fail safely.**
 
-Interactive Zig shell for Linux. Runs foreground programs directly with execv, without shell fallback. The agent-facing diagnostics remain inspect-only. [Guía en español](GUIA.md) · [Batch ledger](LEDGER.md) · [Contract](SPEC.md).
+Interactive Linux shell in Zig 0.16.0 with triple defense-in-depth against accidental destructive expansions (no word-splitting, provenance-aware workspace policy, and scoped Linux Landlock ABI 3+ kernel confinement), plus tamper-evident SHA-256 execution receipts. [Guía en español](GUIA.md) · [Batch ledger](LEDGER.md) · [Contract](SPEC.md).
 
-Build from this directory with Zig 0.16.0, glibc, Linux headers, GNU Readline development files and Python 3.12. Running commands requires Landlock ABI 3+.
+## Security modes
+
+| Flag | Mode | Writes / Redirects | Deletions (`unlink`/`rmdir`) |
+|---|---|---|---|
+| *(default)* / `--readonly` | `readonly` | Blocked everywhere (policy + kernel) | Blocked everywhere (policy + kernel) |
+| `-w` / `--workspace DIR` | `workspace_safe` | Allowed **only** inside `DIR` + `/dev/null` | Blocked **everywhere** (policy + kernel `EACCES`) |
+| `-W` / `--workspace-dev DIR` | `workspace_dev` | Allowed **only** inside `DIR` + `/dev/null` | Allowed **only** inside `DIR` with quoted, non-empty targets; outside `DIR` stays kernel read-only |
+
+Add `--allow-write DIR` (repeatable) for additional writable roots and `--receipts PATH` to append SHA-256 hash-chained JSONL receipts (verify offline with `izhyll --verify-receipts PATH`).
+
+## Build and test
+
+Requires Zig 0.16.0, glibc, Linux headers (Landlock ABI 3+), GNU Readline dev files, and Python 3.12.
 
 ```sh
 zig build -j1
-zig build test -j1
+zig build test -j1 --summary all
 python3 -I tests/cli.py -v
 python3 -I tests/shell.py -v
 ```
 
-Run `zig-out/bin/izhyll` in a terminal. Use `-c`, a script path or piped stdin for batch input. Use `--lex` and `--preview-argv` for diagnostics. See the [verified session checks](evidence/tty-01/check.log).
-
-## Optional first-time user install
+## Release build
 
 ```sh
-zig build -Doptimize=ReleaseSafe -j1 --prefix .runs/tty-release
-IZHYLL_BIN="$PWD/.runs/tty-release/bin/izhyll" python3 -I tests/shell.py -v
-python3 -I ops/install-user.py .runs/tty-release/bin/izhyll
+zig build -Doptimize=ReleaseSafe -j1 --prefix .runs/bloque-a-release
+IZHYLL_BIN="$PWD/.runs/bloque-a-release/bin/izhyll" python3 -I tests/cli.py -v
+IZHYLL_BIN="$PWD/.runs/bloque-a-release/bin/izhyll" python3 -I tests/shell.py -v
 ```
-
-The installer creates a user-local executable and desktop entry. It refuses collisions and leaves the login shell and terminal settings alone. The desktop launcher uses your system terminal emulator.
 
 ## Scope
 
-This profile restricts new writable opens, creation, removal and truncation. Use trusted programs only. Existing descriptors, metadata, IPC and network remain relevant. Programs that write caches may fail. Redirection, globbing, background jobs, full Bash compatibility, agent execution, ISySentinel and recovery remain future work. Keep your usual login shell.
+Supports pipelines (`|`, `&&`, `||`, `;`), redirections (`<`, `>`, `>>`, `2>`, `2>>`, `2>&1`), local and per-command assignments (`K=V`), rich parameter expansions without word-splitting (`${VAR:-def}`, `${VAR:+alt}`, `${#VAR}`, `${VAR#pre}`, `${VAR%suf}`, `$?`, `$$`, `$0..$9`), GNU Readline interactive sessions, and SHA-256 chained receipts. Globbing, `$(...)`, compound scripting (`if/for/while/case`), job control, `izhyll --agent`, and recovery/dataflow remain upcoming blocks. Keep your usual login shell.

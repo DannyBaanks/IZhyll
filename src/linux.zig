@@ -1,5 +1,8 @@
 //! Host interfaces for the single-threaded Linux shell.
 const std = @import("std");
+const contracts = @import("contracts.zig");
+const sandbox = @import("sandbox.zig");
+
 pub const c = @cImport({
     @cDefine("_GNU_SOURCE", "1");
     @cInclude("stdio.h");
@@ -12,14 +15,21 @@ pub const c = @cImport({
     @cInclude("termios.h");
     @cInclude("readline/readline.h");
     @cInclude("readline/history.h");
-    @cInclude("linux/landlock.h");
-    @cInclude("sys/prctl.h");
-    @cInclude("sys/syscall.h");
 });
 
 pub fn env(name: [*:0]const u8) ?[:0]const u8 {
     const value = c.getenv(name) orelse return null;
     return std.mem.span(value);
+}
+
+pub fn envSlice(name: []const u8) ?[]const u8 {
+    if (name.len == 0 or name.len >= 256) return null;
+    var buf: [256]u8 = undefined;
+    @memcpy(buf[0..name.len], name);
+    buf[name.len] = 0;
+    const z: [*:0]const u8 = @ptrCast(&buf);
+    const val = env(z) orelse return null;
+    return val;
 }
 
 pub fn write(fd: c_int, bytes: []const u8) void {
@@ -32,29 +42,11 @@ pub fn write(fd: c_int, bytes: []const u8) void {
     }
 }
 
-// ABI 3 introduced TRUNCATE. An empty allow-list restricts fresh opens,
-// creation, removal and replacement, even in grandchildren. This does not
-// revoke existing descriptors, protect metadata or isolate IPC/network.
-pub fn protect() !void {
-    const abi = c.syscall(c.SYS_landlock_create_ruleset, @as(usize, 0), @as(usize, 0), @as(usize, c.LANDLOCK_CREATE_RULESET_VERSION));
-    if (abi < 3) return error.LandlockAbi3Required;
-    const rules = c.struct_landlock_ruleset_attr{
-        .handled_access_fs = c.LANDLOCK_ACCESS_FS_WRITE_FILE | c.LANDLOCK_ACCESS_FS_TRUNCATE |
-            c.LANDLOCK_ACCESS_FS_REMOVE_DIR | c.LANDLOCK_ACCESS_FS_REMOVE_FILE |
-            c.LANDLOCK_ACCESS_FS_MAKE_CHAR | c.LANDLOCK_ACCESS_FS_MAKE_DIR |
-            c.LANDLOCK_ACCESS_FS_MAKE_REG | c.LANDLOCK_ACCESS_FS_MAKE_SOCK |
-            c.LANDLOCK_ACCESS_FS_MAKE_FIFO | c.LANDLOCK_ACCESS_FS_MAKE_BLOCK |
-            c.LANDLOCK_ACCESS_FS_MAKE_SYM | c.LANDLOCK_ACCESS_FS_REFER,
-    };
-    const fd = c.syscall(c.SYS_landlock_create_ruleset, &rules, @as(usize, @sizeOf(@TypeOf(rules))), @as(usize, 0));
-    if (fd < 0) return error.LandlockCreate;
-    defer _ = c.close(@intCast(fd));
-    const zero: usize = 0;
-    if (c.prctl(c.PR_SET_NO_NEW_PRIVS, @as(usize, 1), zero, zero, zero) != 0 or
-        c.syscall(c.SYS_landlock_restrict_self, fd, zero) != 0) return error.LandlockRestrict;
+pub fn protect(config: sandbox.Config) sandbox.Error!void {
+    try sandbox.apply(config);
 }
 
-// Keep glibc's variadic fortified fcntl wrappers out of translate-c.
+/// Keep glibc's variadic fortified fcntl wrappers out of translate-c.
 pub fn openScript(path: [*:0]const u8) !c_int {
     const linux = std.os.linux;
     const fd = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
@@ -62,7 +54,65 @@ pub fn openScript(path: [*:0]const u8) !c_int {
     return @intCast(fd);
 }
 
+pub fn openRedirect(path: [*:0]const u8, kind: contracts.RedirectKind) !c_int {
+    const linux = std.os.linux;
+    const fd = switch (kind) {
+        .in => linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0),
+        .out_trunc, .err_trunc => linux.open(
+            path,
+            .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+            0o644,
+        ),
+        .out_append, .err_append => linux.open(
+            path,
+            .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true },
+            0o644,
+        ),
+        .err_to_out => return error.InvalidRedirect,
+    };
+    if (linux.errno(fd) != .SUCCESS) return error.CannotOpenRedirect;
+    return @intCast(fd);
+}
+
+/// Opened BEFORE Landlock restriction with O_CLOEXEC so children can never access it.
+pub fn openReceiptFile(path: [*:0]const u8) !c_int {
+    const linux = std.os.linux;
+    const fd = linux.open(
+        path,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true },
+        0o600,
+    );
+    if (linux.errno(fd) != .SUCCESS) return error.CannotOpenReceiptFile;
+    return @intCast(fd);
+}
+
+pub fn dupCloexec(fd: c_int) !c_int {
+    const linux = std.os.linux;
+    const rc = linux.fcntl(fd, linux.F.DUPFD_CLOEXEC, 3);
+    if (linux.errno(rc) != .SUCCESS) return error.DupFailed;
+    return @intCast(rc);
+}
+
 pub fn pipe(fds: *[2]c_int) !void {
     const linux = std.os.linux;
     if (linux.errno(linux.pipe2(fds, .{ .CLOEXEC = true })) != .SUCCESS) return error.Pipe;
+}
+
+pub fn nowMillis() i64 {
+    const linux = std.os.linux;
+    var ts: linux.timespec = undefined;
+    if (linux.errno(linux.clock_gettime(.REALTIME, &ts)) != .SUCCESS) return 0;
+    return @as(i64, ts.sec) * 1000 + @divFloor(@as(i64, ts.nsec), 1_000_000);
+}
+
+extern "c" fn realpath(path: [*:0]const u8, resolved: ?[*]u8) ?[*:0]u8;
+
+pub fn realpathAlloc(a: std.mem.Allocator, path: [:0]const u8) !?[:0]u8 {
+    const resolved = realpath(path.ptr, null) orelse return null;
+    defer c.free(resolved);
+    return try a.dupeZ(u8, std.mem.span(resolved));
+}
+
+pub fn getPid() i32 {
+    return @intCast(c.getpid());
 }

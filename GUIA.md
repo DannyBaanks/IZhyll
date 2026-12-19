@@ -1,105 +1,62 @@
 ```bash
-izhyll
+izhyll                  # modo readonly por defecto (bloquea toda escritura y borrado)
+izhyll -w               # modo workspace_safe en el directorio actual (escribe aquí, borrado bloqueado por kernel)
+izhyll --workspace DIR  # modo workspace_safe acotado a DIR
+izhyll -W               # modo workspace_dev en el directorio actual (dev completo aquí, resto del disco RO)
+izhyll --workspace-dev DIR --receipts ./audit.jsonl
 ```
 
-**Regla de oro** — Aquí los programas sí se ejecutan. Usa solo comandos de confianza. La protección de archivos no cubre la red, los servicios del escritorio, los metadatos ni las salidas ya abiertas por la terminal que inició IZhyll.
+**Regla de oro** — Aquí los programas sí se ejecutan. La defensa en profundidad de IZhyll combina tres capas:
+1. **Expansión sin word-splitting**: una variable `$H` con espacios (como `ISyCo Git`) **nunca** se parte en dos argumentos.
+2. **Política con procedencia (`src/policy.zig`)**: rechaza antes de abrir archivos o hacer `fork` cualquier borrado con variable sin comillas (`rm -rf $H`), prefijo vacío (`rm -rf "$EMPTY/foo"`), destino fuera del workspace, ancestros protegidos (`/` o `$HOME`), wrappers (`env FOO=1 /usr/bin/rm`) y redirecciones fuera de alcance.
+3. **Landlock ABI 3+ en el kernel (`src/sandbox.zig`)**: en `readonly` bloquea toda escritura/borrado; en `workspace_safe` permite escribir/redirigir solo dentro del workspace y bloquea todo borrado a nivel kernel (incluso desde Python/C); en `workspace_dev` confina escritura y borrado exclusivamente al workspace y mantiene todo lo demás en solo lectura.
 
 ## Entrar y salir
 
-También puedes buscar **IZhyll** en el menú de aplicaciones. El lanzador abre la shell en el emulador de terminal de Linux. Al iniciarla desde el repositorio aparece este prompt.
-
 ```text
-IZhyll  |  Landlock  |  help · exit
-IZhyll [~/Development/ISyCo Git/IZhyll] >
+IZhyll  |  Landlock:workspace_safe  |  help · workspace · exit
+IZhyll [~/Development/ISyCo Git/IZhyll] > workspace
+mode: workspace_safe
+write_roots:
+  - /home/danny/Development/ISyCo Git/IZhyll
+delete_roots: (none — kernel & policy blocked)
+receipts: seq=0 head=0000000000000000
 ```
 
-La ruta depende de dónde la abras. Esta sesión real muestra la ayuda, el cambio de nombre del prompt y cómo volver a la shell anterior. Desde el lanzador se cierra la sesión de la ventana.
+Builtins disponibles:
+- `cd [dir|-]`, `pwd`, `echo [-n]`, `true`, `false`, `history`, `help`, `exit [0..255]`
+- `export K[=V] ...`, `unset K ...`, asignaciones locales `X='ISyCo Git'` y temporales por comando `FOO=bar cmd`
+- `workspace` / `policy`: muestra el modo activo, las raíces autorizadas y la cabeza de la cadena de recibos
 
-```text
-IZhyll [~/Development/ISyCo Git/IZhyll] > help
-IZhyll  |  Linux  |  Landlock
-cd [dir|-]   pwd   export K=V   unset K   echo   history   help   exit [0..255]
-PATH commands   |   &&   ||   ;   $NAME   $?   ~   quotes   # comments
-No file creation, writable opens, removal or truncation. No job control.
-In a terminal use Tab, arrows, Ctrl-C and Ctrl-D. Set IZHYLL_PROMPT to customize.
-IZhyll [~/Development/ISyCo Git/IZhyll] > export IZHYLL_PROMPT='ISy'
-ISy [~/Development/ISyCo Git/IZhyll] > cd src && pwd
-/home/danny/Development/ISyCo Git/IZhyll/src
-ISy [~/Development/ISyCo Git/IZhyll/src] > exit
-```
-
-Las flechas recorren hasta 500 entradas en memoria. Un espacio inicial excluye una línea del historial. Tab completa rutas. Ctrl-C cancela la línea o interrumpe el programa en primer plano. Ctrl-D en una línea vacía sale de la sesión.
-
-## Ejecutar desde otra shell
+## Redirecciones y expansiones seguras
 
 ```bash
-izhyll -c 'echo hola | tr a-z A-Z'
+izhyll --workspace . -c 'X="ISyCo Git"; echo "$X" > nota.txt; echo "${X#ISyCo }" >> nota.txt; cat < nota.txt'
+izhyll --workspace . -c 'python3 -c "import sys; sys.stderr.write(\"err\\n\")" 2>&1 | cat'
 ```
 
-```text
-HOLA
-```
+Expansiones soportadas (todas sin *word-splitting*):
+- `$NAME`, `${NAME}`, `${NAME:-default}`, `${NAME-default}`, `${NAME:+alt}`, `${NAME:?msg}`, `${#NAME}`, `${NAME#prefijo}`, `${NAME%sufijo}`
+- Especiales: `$?`, `$$`, `$#`, `$0`, `$1`..`$9`, `~`
+- Las variables inexistentes fallan con error (`UnsetParameter`) salvo que uses `${VAR:-default}` explícitamente.
 
-Una variable conserva un argumento aunque contenga espacios. La comilla simple exterior protege el texto frente a la shell de origen.
+## Recibos encadenados con SHA-256
 
 ```bash
-izhyll -c 'export H="ISyCo Git"; printf "<%s>\n" $H'
+izhyll --workspace . --receipts /tmp/izhyll-audit.jsonl -c 'echo ADAPTION_API_KEY=sk-123; rm nope'
+izhyll --verify-receipts /tmp/izhyll-audit.jsonl
 ```
 
-```text
-<ISyCo Git>
-```
+El archivo de recibos se abre **antes** de activar Landlock con `O_CLOEXEC`, así que los procesos hijos nunca pueden alterarlo ni truncarlo. Las credenciales tipo `*_KEY=`, `*_TOKEN=`, `*_SECRET=` y `Bearer ...` se redactan automáticamente antes de calcular el hash. Cualquier cambio de un solo byte en el archivo hace que `--verify-receipts` falle con salida `2`.
 
-Para ejecutar el script incluido, sitúate en la carpeta del proyecto.
-
-```bash
-izhyll tests/hello.izh
-```
-
-```text
-hello world
-1
-```
-
-## Previsualizar argumentos sin ejecución
+## Diagnósticos sin ejecución
 
 ```bash
 izhyll --preview-argv printf '%s\n' 'ISyCo Git' '$H' ''
+izhyll --lex 'cat <in >out 2>&1 | wc'
 ```
 
-```json
-{"argv":[{"bytes":"printf","origin":"typed"},{"bytes":"%s\\n","origin":"typed"},{"bytes":"ISyCo Git","origin":"typed"},{"bytes":"$H","origin":"typed"},{"bytes":"","origin":"typed"}],"decision":"pending"}
-```
+## Límites actuales (pendientes para Bloques B, C y D)
 
-Se conservan la ruta con espacio, el dólar y el argumento vacío. El programa no ejecutó printf.
-
-## Inspeccionar palabras y operadores
-
-```bash
-izhyll --lex 'echo "$H" | wc'
-```
-
-```json
-[{"kind":"word","start":0,"end":4},{"kind":"word","start":5,"end":9},{"kind":"pipe","start":10,"end":11},{"kind":"word","start":12,"end":14}]
-```
-
-| Resultado | Interpretación |
-|---|---|
-| `pending` | Plan sin autorización. No hay ejecución. |
-| `word` | Palabra con las comillas y escapes originales. Los rangos cuentan bytes y excluyen el extremo final. |
-| `newline`, `semicolon`, `pipe`, `pipe_pipe`, `and_and` | Operadores reconocidos. No se han construido procesos. |
-| Salida 2 | Entrada rechazada o modo sin implementar. Consulta el diagnóstico en stderr. |
-| 125 | Falló el aislamiento o la preparación del proceso. Verifica Landlock ABI 3 o superior. |
-| 126 | Comando bloqueado o imposible de ejecutar. |
-| 127 | No se encontró el programa. Comprueba PATH. |
-| 130 | Interrupción por Ctrl-C. El prompt muestra el último código distinto de cero hasta que otro comando tenga éxito. |
-
-## Límites y trampas
-
-El modo interactivo y los scripts bloquean la creación, las aperturas para escritura, el borrado y el truncado mediante Landlock. Las herramientas que guardan cachés, editan archivos o instalan paquetes pueden fallar. Deja Bash como shell de inicio. No uses esta versión para ejecutar código ajeno ni para reemplazar /bin/sh.
-
-El intérprete admite tuberías en primer plano, condiciones simples y variables. Faltan redirecciones, segundo plano, sustituciones, expansión de comodines y compatibilidad completa con Bash. Las variables ausentes producen un error. Un script leído por stdin espera hasta el final de la entrada.
-
-El lexer acepta un subconjunto. No interpreta variables, globbing ni sustituciones. No valida la gramática completa. La vista JSON de argv exige UTF-8, aunque el constructor interno admite otros bytes. La shell anfitriona puede expandir `$H` si se omiten las comillas simples.
-
-El binario se genera localmente. Para construirlo desde un clon consulta [las instrucciones de compilación](README.md).
+- Faltan globbing seguro (`*.zig`), sustitución de comandos `$(...)`, estructuras compuestas (`if/for/while/case`, funciones), control de trabajos (`&`, `Ctrl-Z`, `fg/bg/jobs`) y el modo JSONL `izhyll --agent`.
+- Landlock no aísla red, IPC ni metadatos de archivos; usa solo programas de confianza y mantén `/bin/bash` como shell de login.

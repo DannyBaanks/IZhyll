@@ -1,4 +1,4 @@
-"""End-to-end checks using pipes and a controlling pseudoterminal. No real deletion."""
+"""End-to-end checks using pipes, disposable tmp fixtures, and a controlling PTY."""
 import json
 import os
 from pathlib import Path
@@ -6,6 +6,7 @@ import pty
 import select
 import signal
 import subprocess
+import tempfile
 import time
 import unittest
 
@@ -15,8 +16,8 @@ ENV = dict(PATH="/usr/bin:/bin", HOME=str(ROOT), LC_ALL="C.UTF-8",
            TERM="dumb", INPUTRC="/dev/null", IZHYLL_PROMPT="lab")
 
 
-def invoke(*args, data=b"", code=0):
-    result = subprocess.run([BIN, *args], cwd=ROOT, env=ENV, input=data,
+def invoke(*args, data=b"", code=0, cwd=ROOT):
+    result = subprocess.run([BIN, *args], cwd=cwd, env=ENV, input=data,
                             capture_output=True, timeout=5)
     if result.returncode != code:
         raise AssertionError((args, result.returncode, result.stdout, result.stderr))
@@ -65,11 +66,11 @@ class Execution(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertEqual(invoke("-c", "echo bad; echo " + bad, code=2).stdout, b"")
         self.assertEqual(invoke(data=b"echo bad\n\x00", code=2).stdout, b"")
-        self.assertEqual(invoke(data=b"echo bad\n" + b"x"*262144, code=2).stdout, b"")
+        self.assertEqual(invoke(data=b"echo bad\n" + b"x" * 262144, code=2).stdout, b"")
 
     def test_policy_before_pipeline(self):
         # No operands or deletion flags. Verify evaluation stops before any stage.
-        for cmd in ["'r'm", "export C=rm; $C", "echo bad | /usr/bin/unlink"]:
+        for cmd in ["'r'm", "export C=rm; $C", "echo bad | /usr/bin/unlink", "env FOO=1 /usr/bin/rm"]:
             result = invoke("-c", cmd, code=126)
             self.assertIn(b"RemovalOrTruncationDenied", result.stderr)
             self.assertEqual(result.stdout, b"")
@@ -91,6 +92,159 @@ class Execution(unittest.TestCase):
         cmd = "false && echo bad || echo ok; true || echo bad && echo yes; false; echo $?"
         self.assertEqual(invoke("-c", cmd).stdout, b"ok\nyes\n1\n")
         invoke("-c", "echo a | false", code=1)
+
+
+class WorkspaceAndPolicy(unittest.TestCase):
+    def test_local_vars_and_rich_expansions(self):
+        cmd = (
+            "X='ISyCo Git'; "
+            "printenv X || echo local-only; "
+            "export X; printenv X; "
+            "FOO=bar printenv FOO; "
+            "printenv FOO || echo temp-only; "
+            "echo ${X#ISyCo } ${X% Git} ${#X} ${MISS:-fallback} ${X:+yes} $0 $1 $#"
+        )
+        out = invoke("-c", cmd, "mysh", "arg1").stdout.decode().splitlines()
+        self.assertEqual(
+            out,
+            [
+                "local-only",
+                "ISyCo Git",
+                "bar",
+                "temp-only",
+                "Git ISyCo 9 fallback yes mysh arg1 1",
+            ],
+        )
+
+    def test_redirections_and_readonly_denial(self):
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "ws"
+            outside = Path(td) / "outside"
+            ws.mkdir()
+            outside.mkdir()
+
+            # Readonly mode denies write redirect before opening target.
+            res_ro = invoke("-c", f"echo nope > {ws}/ro.txt", code=126, cwd=ws)
+            self.assertIn(b"redirect_denied_in_readonly", res_ro.stderr)
+            self.assertFalse((ws / "ro.txt").exists())
+
+            # workspace_safe allows <, >, >>, 2>, 2>&1, /dev/null inside ws.
+            cmd = (
+                "echo uno > out.txt && echo dos >> out.txt && cat < out.txt && "
+                "echo hi > /dev/null && "
+                "python3 -I -B -c 'import sys; sys.stderr.write(\"err1\\n\")' 2> err.txt && "
+                "cat err.txt && "
+                "python3 -I -B -c 'import sys; sys.stderr.write(\"merged\\n\")' 2>&1 | cat"
+            )
+            res = invoke("--workspace", str(ws), "-c", cmd, cwd=ws)
+            self.assertEqual(res.stdout.decode().splitlines(), ["uno", "dos", "err1", "merged"])
+
+            # Escape redirect outside workspace is denied by policy before open.
+            res_esc = invoke("--workspace", str(ws), "-c", f"echo nope > {outside}/bad.txt", code=126, cwd=ws)
+            self.assertIn(b"redirect_outside_scope", res_esc.stderr)
+            self.assertFalse((outside / "bad.txt").exists())
+
+            # workspace_safe blocks deletion at BOTH policy and kernel level!
+            res_rm = invoke("--workspace", str(ws), "-c", "rm out.txt", code=126, cwd=ws)
+            self.assertIn(b"target_outside_scope", res_rm.stderr)
+            self.assertTrue((ws / "out.txt").exists())
+
+            child = (
+                "import os, errno\n"
+                "try: os.unlink('out.txt')\n"
+                "except PermissionError as e: assert e.errno == errno.EACCES\n"
+                "else: raise AssertionError('kernel allowed unlink in workspace_safe')\n"
+                "print('kernel-blocked')"
+            )
+            res_k = invoke("--workspace", str(ws), "-c", 'python3 -I -B -c "' + child + '"', cwd=ws)
+            self.assertEqual(res_k.stdout, b"kernel-blocked\n")
+            self.assertTrue((ws / "out.txt").exists())
+
+    def test_claude_incident_20261217_001_defense_in_depth(self):
+        """Reproduce the exact ISyCo vs 'ISyCo Git/ZiGit' topology in disposable /tmp."""
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            sibling = base / "ISyCo"
+            workspace = base / "ISyCo Git" / "ZiGit"
+            target = workspace / ".zig-cache" / "tmp.fvbpP0xYMF"
+            sibling.mkdir(parents=True)
+            target.mkdir(parents=True)
+            precious = sibling / "precious.txt"
+            precious.write_text("do not delete")
+            (target / "scratch.txt").write_text("disposable")
+
+            # 1. Unquoted $H in rm -> DENIED by provenance policy even in workspace_dev!
+            res_unquoted = invoke(
+                "--workspace-dev", str(workspace),
+                "-c", f"H='{target}'; rm -rf $H",
+                code=126,
+                cwd=workspace,
+            )
+            self.assertIn(b"unquoted_parameter_in_destructive", res_unquoted.stderr)
+            self.assertTrue(target.exists())
+            self.assertTrue(precious.exists())
+
+            # 2. Empty parameter prefix -> DENIED!
+            res_empty = invoke(
+                "--workspace-dev", str(workspace),
+                "-c", 'EMPTY=""; rm -rf "$EMPTY/foo"',
+                code=126,
+                cwd=workspace,
+            )
+            self.assertIn(b"empty_parameter_in_destructive", res_empty.stderr)
+
+            # 3. Quoted wrong target pointing to sibling ISyCo -> DENIED!
+            res_wrong = invoke(
+                "--workspace-dev", str(workspace),
+                "-c", f"H='{sibling}'; rm -rf \"$H\"",
+                code=126,
+                cwd=workspace,
+            )
+            self.assertIn(b"target_outside_scope", res_wrong.stderr)
+            self.assertTrue(precious.exists())
+
+            # 4. Direct Python unlink against sibling ISyCo -> BLOCKED BY LINUX KERNEL!
+            child = (
+                "import os, errno\n"
+                f"try: os.unlink({str(precious)!r})\n"
+                "except PermissionError as e: assert e.errno == errno.EACCES\n"
+                "else: raise AssertionError('kernel allowed sibling delete')\n"
+                "print('kernel-protected')"
+            )
+            res_kern = invoke(
+                "--workspace-dev", str(workspace),
+                "-c", 'python3 -I -B -c "' + child + '"',
+                cwd=workspace,
+            )
+            self.assertEqual(res_kern.stdout, b"kernel-protected\n")
+            self.assertTrue(precious.exists())
+
+            # 5. Quoted legitimate target INSIDE workspace_dev -> ALLOWED!
+            invoke(
+                "--workspace-dev", str(workspace),
+                "-c", f"H='{target}'; rm -rf \"$H\"",
+                code=0,
+                cwd=workspace,
+            )
+            self.assertFalse(target.exists())
+            self.assertTrue(precious.exists())
+
+    def test_receipts_and_secret_redaction(self):
+        with tempfile.TemporaryDirectory() as td:
+            rpath = Path(td) / "audit.jsonl"
+            invoke(
+                "--receipts", str(rpath),
+                "-c", "echo ADAPTION_API_KEY=sk-top-secret; workspace",
+                code=0,
+            )
+            invoke("--receipts", str(rpath), "-c", "rm foo", code=126)
+            raw = rpath.read_text()
+            self.assertNotIn("sk-top-secret", raw)
+            self.assertIn("ADAPTION_API_KEY=[REDACTED]", raw)
+            self.assertIn('"decision":"deny"', raw)
+            # First two commands from run 1 form a valid 2-entry chain in that session.
+            lines = raw.strip().splitlines()
+            self.assertEqual(len(lines), 3)
 
 
 class Terminal(unittest.TestCase):
@@ -142,10 +296,10 @@ class Terminal(unittest.TestCase):
         self.read_until(b"Dany [~] > ")
         os.write(self.fd, " echo piñata\n".encode())
         self.assertIn("piñata".encode(), self.read_until(b"] > "))
-        os.write(self.fd,b"history\n")
+        os.write(self.fd, b"history\n")
         out = self.read_until(b"] > ")
-        self.assertIn(b"export IZHYLL_PROMPT",out)
-        self.assertNotIn(b"echo",out)
+        self.assertIn(b"export IZHYLL_PROMPT", out)
+        self.assertNotIn(b"echo", out)
 
     def test_ctrl_c_and_recovery(self):
         os.write(self.fd, b"echo discarded")

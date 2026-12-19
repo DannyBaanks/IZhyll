@@ -2,13 +2,26 @@ const std = @import("std");
 const host = @import("linux.zig");
 const c = host.c;
 const engine = @import("execute.zig");
+const contracts = @import("contracts.zig");
+const policy = @import("policy.zig");
+const sandbox = @import("sandbox.zig");
 const eql = std.mem.eql;
 const max_input = 256 * 1024;
 
 const usage =
-    \\Usage: izhyll [-i] | -c TEXT | SCRIPT | --lex TEXT | --preview-argv COMMAND [ARG ...]
+    \\Usage: izhyll [OPTIONS] [-i | -c TEXT | SCRIPT]
+    \\       izhyll --lex TEXT | --preview-argv COMMAND [ARG ...] | --verify-receipts PATH
+    \\
+    \\Security modes (Linux Landlock ABI 3+ + Provenance Policy):
+    \\  (default) / --readonly     Read-only Landlock everywhere; zero writes or deletions.
+    \\  -w / --workspace DIR       Allow writes/redirects inside DIR; kernel blocks ALL deletions.
+    \\  -W / --workspace-dev DIR   Allow dev work inside DIR; outside DIR stays read-only at kernel level,
+    \\                             and unquoted/empty/outside-scope deletions are still denied.
+    \\  --allow-write DIR          Add an extra writable root (repeatable).
+    \\  --receipts PATH            Append SHA-256 hash-chained JSONL execution receipts (O_CLOEXEC).
+    \\
     \\A terminal starts an interactive session. Piped input is read as a script.
-    \\Linux Landlock ABI 3+ required for execution. Type help for the supported subset.
+    \\Type `help` or `workspace` inside IZhyll for the supported subset and active policy.
     \\
 ;
 
@@ -30,8 +43,8 @@ fn report(err: anyerror) u8 {
     host.write(2, @errorName(err));
     host.write(2, "\n");
     return switch (err) {
-        error.RemovalOrTruncationDenied, error.PlanNotAllowed => 126,
-        error.LandlockAbi3Required, error.LandlockCreate, error.LandlockRestrict => 125,
+        error.RemovalOrTruncationDenied, error.PlanNotAllowed, error.PolicyDenied, error.RedirectDenied => 126,
+        error.LandlockAbi3Required, error.LandlockCreate, error.LandlockAddRule, error.LandlockRestrict, error.InvalidRootPath, error.EmptyWriteRoots => 125,
         else => 2,
     };
 }
@@ -55,8 +68,7 @@ fn prompt(buf: []u8, status: u8) [:0]const u8 {
     return text;
 }
 
-fn interactive() u8 {
-    var state: engine.State = .{};
+fn interactive(state: *engine.State) u8 {
     _ = c.setlocale(c.LC_CTYPE, "");
     _ = c.signal(c.SIGINT, interrupt);
     _ = c.signal(c.SIGQUIT, c.SIG_IGN);
@@ -65,7 +77,9 @@ fn interactive() u8 {
     c.rl_event_hook = pollInterrupt;
     c.using_history();
     c.stifle_history(500);
-    host.write(2, "IZhyll  |  Landlock  |  help · exit\n");
+    host.write(2, "IZhyll  |  Landlock:");
+    host.write(2, @tagName(state.scope.mode));
+    host.write(2, "  |  help · workspace · exit\n");
     while (!state.exiting) {
         var buf: [8192]u8 = undefined;
         interrupted = 0;
@@ -89,7 +103,7 @@ fn interactive() u8 {
         if (line[0] != ' ') c.add_history(raw);
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
-        engine.evaluate(arena.allocator(), &state, line) catch |err| {
+        engine.evaluate(arena.allocator(), state, line) catch |err| {
             state.status = report(err);
         };
         if (state.status == 130) host.write(2, "\n");
@@ -116,27 +130,181 @@ fn script(a: std.mem.Allocator, path: ?[:0]const u8) ![]const u8 {
     return error.InputTooLong;
 }
 
+fn canonicalRoot(a: std.mem.Allocator, raw: []const u8) ![:0]const u8 {
+    var cwd_buf: [4096]u8 = undefined;
+    const cwd_ptr: [*:0]const u8 = @ptrCast(std.c.getcwd(&cwd_buf, cwd_buf.len) orelse return error.WorkingDirectory);
+    const cwd = std.mem.span(cwd_ptr);
+    const norm = try policy.normalizePath(a, cwd, raw);
+    const norm_z = try a.dupeZ(u8, norm);
+    // Prefer kernel realpath when the directory already exists so symlinks match Landlock.
+    if (try host.realpathAlloc(a, norm_z)) |resolved| {
+        return resolved;
+    }
+    return norm_z;
+}
+
 fn session(a: std.mem.Allocator, args: []const [:0]const u8) !u8 {
-    if (args.len == 1 and eql(u8, args[0], "--help")) {
-        host.write(1, usage);
-        return 0;
+    var mode: contracts.SecurityMode = .readonly;
+    var raw_roots: std.ArrayList([]const u8) = .empty;
+    var receipt_path: ?[:0]const u8 = null;
+    var force = false;
+    var command_text: ?[:0]const u8 = null;
+    var script_path: ?[:0]const u8 = null;
+    var positional: std.ArrayList([]const u8) = .empty;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (eql(u8, arg, "--help") or eql(u8, arg, "-h")) {
+            host.write(1, usage);
+            return 0;
+        }
+        if (eql(u8, arg, "--version")) {
+            host.write(1, "IZhyll 0.2.0-dev (Linux, Landlock, Provenance Policy)\n");
+            return 0;
+        }
+        if (eql(u8, arg, "--readonly")) {
+            mode = .readonly;
+            continue;
+        }
+        if (eql(u8, arg, "-w")) {
+            if (mode == .readonly) mode = .workspace_safe;
+            try raw_roots.append(a, ".");
+            continue;
+        }
+        if (eql(u8, arg, "-W")) {
+            mode = .workspace_dev;
+            try raw_roots.append(a, ".");
+            continue;
+        }
+        if (eql(u8, arg, "--workspace")) {
+            i += 1;
+            if (i >= args.len) return error.BadArguments;
+            if (mode == .readonly) mode = .workspace_safe;
+            try raw_roots.append(a, args[i]);
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--workspace=")) {
+            if (mode == .readonly) mode = .workspace_safe;
+            try raw_roots.append(a, arg["--workspace=".len..]);
+            continue;
+        }
+        if (eql(u8, arg, "--workspace-dev")) {
+            i += 1;
+            if (i >= args.len) return error.BadArguments;
+            mode = .workspace_dev;
+            try raw_roots.append(a, args[i]);
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--workspace-dev=")) {
+            mode = .workspace_dev;
+            try raw_roots.append(a, arg["--workspace-dev=".len..]);
+            continue;
+        }
+        if (eql(u8, arg, "--allow-write")) {
+            i += 1;
+            if (i >= args.len) return error.BadArguments;
+            if (mode == .readonly) mode = .workspace_safe;
+            try raw_roots.append(a, args[i]);
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--allow-write=")) {
+            if (mode == .readonly) mode = .workspace_safe;
+            try raw_roots.append(a, arg["--allow-write=".len..]);
+            continue;
+        }
+        if (eql(u8, arg, "--receipts")) {
+            i += 1;
+            if (i >= args.len) return error.BadArguments;
+            receipt_path = args[i];
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--receipts=")) {
+            receipt_path = try a.dupeZ(u8, arg["--receipts=".len..]);
+            continue;
+        }
+        if (eql(u8, arg, "-i")) {
+            force = true;
+            continue;
+        }
+        if (eql(u8, arg, "-c")) {
+            i += 1;
+            if (i >= args.len) return error.BadArguments;
+            command_text = args[i];
+            // Remaining args after `-c TEXT` become `$0`, `$1`, ...
+            if (i + 1 < args.len) {
+                for (args[i + 1 ..]) |parg| try positional.append(a, parg);
+            }
+            break;
+        }
+        if (std.mem.startsWith(u8, arg, "-")) return error.BadArguments;
+        script_path = arg;
+        for (args[i + 1 ..]) |parg| try positional.append(a, parg);
+        break;
     }
-    if (args.len == 1 and eql(u8, args[0], "--version")) {
-        host.write(1, "IZhyll 0.1.0-dev (Linux, Landlock)\n");
-        return 0;
-    }
+
+    if (force and (command_text != null or script_path != null)) return error.BadArguments;
     const tty = c.isatty(0) == 1;
-    const force = args.len == 1 and eql(u8, args[0], "-i");
-    const command = args.len == 2 and eql(u8, args[0], "-c");
-    if (!force and !command and (args.len > 1 or (args.len == 1 and std.mem.startsWith(u8, args[0], "-"))))
-        return error.BadArguments;
     if (force and !tty) return error.TerminalRequired;
-    try host.protect();
+
+    // Resolve workspace roots & open receipt file BEFORE Landlock restriction.
+    var roots_z: std.ArrayList([:0]const u8) = .empty;
+    var roots_slice: std.ArrayList([]const u8) = .empty;
+    for (raw_roots.items) |r| {
+        const canon = try canonicalRoot(a, r);
+        try roots_z.append(a, canon);
+        try roots_slice.append(a, canon);
+    }
+
+    var state = engine.State.init(a);
+    defer state.deinit();
+
+    if (receipt_path) |rp| {
+        state.receipt_fd = try host.openReceiptFile(rp.ptr);
+    }
+
+    var protected: std.ArrayList([]const u8) = .empty;
+    try protected.append(a, "/");
+    if (host.env("HOME")) |home| {
+        const home_is_root = for (roots_slice.items) |r| {
+            if (eql(u8, r, home)) break true;
+        } else false;
+        if (!home_is_root) try protected.append(a, home);
+    }
+
+    state.scope = .{
+        .mode = mode,
+        .write_roots = roots_slice.items,
+        .delete_roots = if (mode == .workspace_dev) roots_slice.items else &.{},
+        .protected_paths = protected.items,
+    };
+
+    try host.protect(.{
+        .mode = mode,
+        .write_roots = roots_z.items,
+        .allow_dev_null = true,
+    });
     try engine.syncPwd();
-    if (tty and (force or args.len == 0)) return interactive();
-    const input = if (command) args[1] else try script(a, if (args.len == 0) null else args[0]);
-    if (input.len > max_input) return error.InputTooLong;
-    var state: engine.State = .{};
+
+    if (command_text) |text| {
+        if (text.len > max_input) return error.InputTooLong;
+        if (positional.items.len > 0) {
+            state.script_name = positional.items[0];
+            state.positional = positional.items[1..];
+        }
+        try engine.evaluate(a, &state, text);
+        return state.status;
+    }
+    if (script_path) |sp| {
+        state.script_name = sp;
+        state.positional = positional.items;
+        const input = try script(a, sp);
+        try engine.evaluate(a, &state, input);
+        return state.status;
+    }
+    if (tty or force) return interactive(&state);
+
+    const input = try script(a, null);
     try engine.evaluate(a, &state, input);
     return state.status;
 }
@@ -147,4 +315,8 @@ pub fn start(a: std.mem.Allocator, args: []const [:0]const u8) u8 {
 
 test {
     _ = @import("parse.zig");
+    _ = @import("policy.zig");
+    _ = @import("vars.zig");
+    _ = @import("sandbox.zig");
+    _ = @import("receipt.zig");
 }

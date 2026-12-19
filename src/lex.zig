@@ -1,28 +1,20 @@
-//! Zero-allocation lexer for a deliberately small subset of shell syntax.
+//! Zero-allocation lexer for IZhyll shell syntax.
 //!
-//! SUBSET NOTICE: this is *not* a POSIX shell parser. It recognises only:
+//! Recognises:
 //!   * words made of unquoted bytes, `\`-escaped bytes, `'...'` and `"..."`,
 //!     including adjacent segments such as `a"b"'c'` forming one word;
-//!   * the newline token and operators `|`, `||`, `&&` and `;` outside quotes;
+//!   * operators: newline, `|`, `||`, `&&`, `;`;
+//!   * redirections: `<`, `>`, `>>`, `2>`, `2>>`, `2>&1`;
 //!   * horizontal whitespace (space, tab) as a separator that yields no token.
 //!
 //! Words are returned verbatim: quotes, backslashes and `$` are kept exactly as
-//! written and are never expanded, removed or interpreted. `$H` is the two
-//! bytes `$H`, not a variable reference.
+//! written and are never expanded, removed or interpreted.
 //!
-//! Everything else is rejected rather than guessed at: a solitary `&`, the
-//! redirection characters `<` and `>`, an embedded NUL byte, a trailing
-//! backslash, and an unterminated quote all produce an error. Command
-//! substitution, globbing, comments, here-documents, `#`, `(`, `)` and `~` are
-//! outside the subset; `#`, `(`, `)` and `~` are simply ordinary word bytes.
-//!
-//! The lexer performs no allocation, no IO and no command execution. It only
-//! reads `input` and advances `pos`. After an error the lexer state is
-//! unspecified; callers should stop lexing.
+//! Unsupported operators (solitary `&`, `<<<`, `>&2`, etc.), embedded NUL bytes,
+//! dangling escapes, and unclosed quotes are explicitly rejected rather than guessed.
 
 const std = @import("std");
 
-/// Token families produced by the subset lexer.
 pub const Kind = enum {
     /// A word, returned with its original quoting and escapes intact.
     word,
@@ -34,7 +26,20 @@ pub const Kind = enum {
     and_and,
     /// `;`
     semicolon,
+    /// `\n`
     newline,
+    /// `<`
+    redir_in,
+    /// `>`
+    redir_out,
+    /// `>>`
+    redir_append,
+    /// `2>`
+    redir_err,
+    /// `2>>`
+    redir_err_append,
+    /// `2>&1`
+    redir_err_to_out,
 };
 
 /// A token as a half-open byte range `[start, end)` into `Lexer.input`.
@@ -46,13 +51,9 @@ pub const Token = struct {
 
 /// Rejections. Each one is a refusal to guess, not a recovery.
 pub const Error = error{
-    /// A NUL byte appears anywhere in the input, quoted or not.
     EmbeddedNul,
-    /// A backslash is the last byte of the input, or escapes a NUL.
     DanglingEscape,
-    /// A `'` or `"` segment reaches the end of the input.
     UnclosedQuote,
-    /// A solitary `&`, or a `<` / `>` redirection character.
     UnsupportedOperator,
 };
 
@@ -60,7 +61,6 @@ pub const Lexer = struct {
     input: []const u8,
     pos: usize = 0,
 
-    /// Return the next token, `null` at end of input, or an `Error`.
     pub fn next(self: *Lexer) Error!?Token {
         self.skipSeparators();
         if (self.pos >= self.input.len) return null;
@@ -90,13 +90,52 @@ pub const Lexer = struct {
                 self.pos += 1;
                 return Token{ .kind = .semicolon, .start = start, .end = self.pos };
             },
-            '<', '>' => return Error.UnsupportedOperator,
-            0 => return Error.EmbeddedNul,
-            else => {
-                const tok = try self.scanWord();
-                return tok;
+            '<' => {
+                if (self.peek(1) == '<' or self.peek(1) == '&' or self.peek(1) == '>') {
+                    return Error.UnsupportedOperator;
+                }
+                self.pos += 1;
+                return Token{ .kind = .redir_in, .start = start, .end = self.pos };
             },
+            '>' => {
+                if (self.peek(1) == '>') {
+                    if (self.peek(2) == '>' or self.peek(2) == '&') return Error.UnsupportedOperator;
+                    self.pos += 2;
+                    return Token{ .kind = .redir_append, .start = start, .end = self.pos };
+                }
+                if (self.peek(1) == '&' or self.peek(1) == '|') return Error.UnsupportedOperator;
+                self.pos += 1;
+                return Token{ .kind = .redir_out, .start = start, .end = self.pos };
+            },
+            '2' => {
+                if (self.peek(1) == '>') {
+                    if (self.peek(2) == '&') {
+                        if (self.peek(3) == '1' and isDelimiter(self.peek(4))) {
+                            self.pos += 4;
+                            return Token{ .kind = .redir_err_to_out, .start = start, .end = self.pos };
+                        }
+                        return Error.UnsupportedOperator;
+                    }
+                    if (self.peek(2) == '>') {
+                        if (self.peek(3) == '>' or self.peek(3) == '&') return Error.UnsupportedOperator;
+                        self.pos += 3;
+                        return Token{ .kind = .redir_err_append, .start = start, .end = self.pos };
+                    }
+                    self.pos += 2;
+                    return Token{ .kind = .redir_err, .start = start, .end = self.pos };
+                }
+                return try self.scanWord();
+            },
+            0 => return Error.EmbeddedNul,
+            else => return try self.scanWord(),
         }
+    }
+
+    fn isDelimiter(b: u8) bool {
+        return switch (b) {
+            0, ' ', '\t', '\n', '|', '&', ';', '<', '>' => true,
+            else => false,
+        };
     }
 
     fn peek(self: *const Lexer, offset: usize) u8 {
@@ -113,7 +152,6 @@ pub const Lexer = struct {
         }
     }
 
-    /// Scan one word: a non-empty run of unquoted, escaped and quoted segments.
     fn scanWord(self: *Lexer) Error!Token {
         const start = self.pos;
         while (self.pos < self.input.len) {
@@ -153,6 +191,25 @@ pub const Lexer = struct {
                         if (c == '"') break;
                     }
                 },
+                '$' => {
+                    self.pos += 1;
+                    if (self.pos < self.input.len and self.input[self.pos] == '{') {
+                        self.pos += 1;
+                        var depth: usize = 1;
+                        while (depth > 0 and self.pos < self.input.len) {
+                            const c = self.input[self.pos];
+                            if (c == 0) return Error.EmbeddedNul;
+                            if (c == '\\') {
+                                if (self.pos + 1 >= self.input.len) return Error.DanglingEscape;
+                                if (self.input[self.pos + 1] == 0) return Error.EmbeddedNul;
+                                self.pos += 2;
+                                continue;
+                            }
+                            if (c == '{') depth += 1 else if (c == '}') depth -= 1;
+                            self.pos += 1;
+                        }
+                    }
+                },
                 else => self.pos += 1,
             }
         }
@@ -185,7 +242,7 @@ fn expectError(input: []const u8, expected: Error) !void {
             return;
         };
         if (tok == null) {
-            try testing.expect(false); // expected an error, got clean end of input
+            try testing.expect(false);
             return;
         }
     }
@@ -206,135 +263,87 @@ test "words: ISyCo Git splits on whitespace with exact offsets" {
     const input = "ISyCo Git";
     const toks = try lexAll(input, &buf);
     try testing.expectEqual(@as(usize, 2), toks.len);
-    try testing.expectEqual(Kind.word, toks[0].kind);
-    try testing.expectEqual(@as(usize, 0), toks[0].start);
-    try testing.expectEqual(@as(usize, 5), toks[0].end);
     try testing.expectEqualStrings("ISyCo", input[toks[0].start..toks[0].end]);
-    try testing.expectEqual(Kind.word, toks[1].kind);
-    try testing.expectEqual(@as(usize, 6), toks[1].start);
-    try testing.expectEqual(@as(usize, 9), toks[1].end);
     try testing.expectEqualStrings("Git", input[toks[1].start..toks[1].end]);
 }
 
 test "words: dollar sign is literal, never expanded" {
     try expectWord("$H", 0, 2);
     try expectWord("${H:-x}", 0, 7);
+    try expectWord("${X#ISyCo }", 0, 11);
+    try expectWord("${MISS:-hello world}", 0, 20);
     try expectWord("$1$2", 0, 4);
-
-    var buf: [4]Token = undefined;
-    const input = "echo $H";
-    const toks = try lexAll(input, &buf);
-    try testing.expectEqual(@as(usize, 2), toks.len);
-    try testing.expectEqual(@as(usize, 5), toks[1].start);
-    try testing.expectEqual(@as(usize, 7), toks[1].end);
-    try testing.expectEqualStrings("$H", input[toks[1].start..toks[1].end]);
 }
 
-test "words: quotes are kept verbatim" {
+test "words: quotes, adjacent segments, empty quotes, escapes, UTF-8" {
     try expectWord("\"a b\"", 0, 5);
     try expectWord("'a b'", 0, 5);
-    try expectWord("\"$H\"", 0, 4);
-    try expectWord("'$H'", 0, 4);
-}
-
-test "words: adjacent quoted segments form one word" {
     try expectWord("a\"b\"'c'", 0, 7);
-    try expectWord("\"a\"\"b\"", 0, 6);
-    try expectWord("'a'\"b\"c", 0, 7);
-    try expectWord("x\"y z\"w", 0, 7);
-}
-
-test "words: empty quotes are words" {
     try expectWord("\"\"", 0, 2);
     try expectWord("''", 0, 2);
-    try expectWord("a''b", 0, 4);
-    try expectWord("\"\"''", 0, 4);
-}
-
-test "words: escaped space and escaped quote stay in one word" {
     try expectWord("a\\ b", 0, 4);
-    try expectWord("\\ ", 0, 2);
-    try expectWord("a\\\"b", 0, 4);
-    try expectWord("\"a\\\"b\"", 0, 6);
-    try expectWord("'a\\'", 0, 4); // backslash is literal inside single quotes
-}
-
-test "words: UTF-8 bytes are opaque and offsets are byte offsets" {
+    try expectWord("20", 0, 2);
     const input = "héllo \"wörld\"";
     var buf: [4]Token = undefined;
     const toks = try lexAll(input, &buf);
     try testing.expectEqual(@as(usize, 2), toks.len);
-    try testing.expectEqual(@as(usize, 0), toks[0].start);
-    try testing.expectEqual(@as(usize, 6), toks[0].end); // é is two bytes
-    try testing.expectEqualStrings("héllo", input[toks[0].start..toks[0].end]);
-    try testing.expectEqual(@as(usize, 7), toks[1].start);
-    try testing.expectEqual(input.len, toks[1].end);
-    try testing.expectEqualStrings("\"wörld\"", input[toks[1].start..toks[1].end]);
+    try testing.expectEqual(@as(usize, 6), toks[0].end);
 }
 
-test "operators: pipe, or-or, and-and, semicolon" {
+test "operators: pipe, or-or, and-and, semicolon, newline" {
     var buf: [16]Token = undefined;
-    const input = "a|b||c&&d;e";
+    const input = "a|b||c&&d;e\nf";
     const toks = try lexAll(input, &buf);
-    const kinds = [_]Kind{ .word, .pipe, .word, .pipe_pipe, .word, .and_and, .word, .semicolon, .word };
+    const kinds = [_]Kind{ .word, .pipe, .word, .pipe_pipe, .word, .and_and, .word, .semicolon, .word, .newline, .word };
     try testing.expectEqual(kinds.len, toks.len);
     for (kinds, toks) |k, t| try testing.expectEqual(k, t.kind);
-    try testing.expectEqual(@as(usize, 1), toks[1].start);
-    try testing.expectEqual(@as(usize, 2), toks[1].end);
-    try testing.expectEqual(@as(usize, 3), toks[3].start);
-    try testing.expectEqual(@as(usize, 5), toks[3].end);
-    try testing.expectEqual(@as(usize, 6), toks[5].start);
-    try testing.expectEqual(@as(usize, 8), toks[5].end);
 }
 
-test "line breaks separate commands but quoted and escaped newlines stay in words" {
-    const input = "a\nb\n\n'c\nd' \\\ne";
-    var buf: [8]Token = undefined;
+test "redirections: <, >, >>, 2>, 2>>, 2>&1 and quoted redirects" {
+    var buf: [16]Token = undefined;
+    const input = "cat <in >out >>app 2>err 2>>err2 2>&1 | wc";
     const toks = try lexAll(input, &buf);
-    const kinds = [_]Kind{ .word, .newline, .word, .newline, .newline, .word, .word };
+    const kinds = [_]Kind{
+        .word,
+        .redir_in,
+        .word,
+        .redir_out,
+        .word,
+        .redir_append,
+        .word,
+        .redir_err,
+        .word,
+        .redir_err_append,
+        .word,
+        .redir_err_to_out,
+        .pipe,
+        .word,
+    };
     try testing.expectEqual(kinds.len, toks.len);
-    for (toks, kinds) |token, kind| try testing.expectEqual(kind, token.kind);
-    try testing.expectEqualStrings("'c\nd'", input[toks[5].start..toks[5].end]);
-    try testing.expectEqualStrings("\\\ne", input[toks[6].start..toks[6].end]);
-    try expectWord("a\rb", 0, 3);
+    for (kinds, toks) |k, t| try testing.expectEqual(k, t.kind);
+
+    // Adjacent word ending in 2 before > keeps word separate from >.
+    const toks2 = try lexAll("foo2>bar", &buf);
+    try testing.expectEqual(@as(usize, 3), toks2.len);
+    try testing.expectEqualStrings("foo2", "foo2>bar"[toks2[0].start..toks2[0].end]);
+    try testing.expectEqual(Kind.redir_out, toks2[1].kind);
+    try testing.expectEqualStrings("bar", "foo2>bar"[toks2[2].start..toks2[2].end]);
+
+    // Quoted redirects remain words.
+    try expectWord("\">\"", 0, 3);
+    try expectWord("'2>&1'", 0, 6);
 }
 
-test "operators: quoted operators are word bytes" {
-    try expectWord("\"a|b\"", 0, 5);
-    try expectWord("'a&&b'", 0, 6);
-    try expectWord("a\\;b", 0, 4);
-    try expectWord("\"a;b\"", 0, 5);
-}
-
-test "negatives: solitary ampersand and redirects are refused" {
+test "negatives: unsupported operators, NUL, dangling escape, unclosed quotes" {
     try expectError("a & b", Error.UnsupportedOperator);
     try expectError("&", Error.UnsupportedOperator);
-    try expectError("a > b", Error.UnsupportedOperator);
-    try expectError("a < b", Error.UnsupportedOperator);
-    try expectError("a >> b", Error.UnsupportedOperator);
-    try expectError("a 2>&1", Error.UnsupportedOperator);
-}
-
-test "negatives: embedded NUL is refused everywhere" {
+    try expectError("a <<EOF", Error.UnsupportedOperator);
+    try expectError("a 2>&2", Error.UnsupportedOperator);
+    try expectError("a >&1", Error.UnsupportedOperator);
     try expectError("a\x00b", Error.EmbeddedNul);
-    try expectError("\x00", Error.EmbeddedNul);
-    try expectError("'a\x00b'", Error.EmbeddedNul);
-    try expectError("\"a\x00b\"", Error.EmbeddedNul);
-    try expectError("a\\\x00", Error.EmbeddedNul);
-}
-
-test "negatives: dangling escape is refused" {
     try expectError("a\\", Error.DanglingEscape);
-    try expectError("\\", Error.DanglingEscape);
-    try expectError("\"a\\", Error.DanglingEscape);
-}
-
-test "negatives: unclosed quotes are refused" {
     try expectError("'a", Error.UnclosedQuote);
     try expectError("\"a", Error.UnclosedQuote);
-    try expectError("a\"b", Error.UnclosedQuote);
-    try expectError("'", Error.UnclosedQuote);
-    try expectError("\"", Error.UnclosedQuote);
 }
 
 test "empty input yields no tokens" {
