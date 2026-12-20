@@ -391,7 +391,7 @@ const Parser = struct {
             return self.funcDef(self.textOf(nt), false);
         }
         const nt = try self.peekN(1);
-        if (nt != null and nt.?.kind == .lparen) {
+        if (!std.mem.eql(u8, w, "[[") and nt != null and nt.?.kind == .lparen) {
             _ = try self.next();
             return self.funcDef(w, true);
         }
@@ -440,8 +440,23 @@ const Parser = struct {
                 try words.append(self.a, w);
             }
         }
+        var in_double_bracket = assignments.items.len == 0 and words.items.len == 1 and std.mem.eql(u8, words.items[0], "[[");
         while (true) {
             const t = (try self.peek()) orelse break;
+            if (in_double_bracket) {
+                switch (t.kind) {
+                    .word, .and_and, .pipe_pipe, .lparen, .rparen, .redir_in, .redir_out => {
+                        _ = try self.next();
+                        const raw = self.textOf(t);
+                        try words.append(self.a, raw);
+                        if (t.kind == .word and std.mem.eql(u8, raw, "]]")) {
+                            in_double_bracket = false;
+                        }
+                        continue;
+                    },
+                    else => break,
+                }
+            }
             if (tokenToRedirectKind(t.kind)) |rk| {
                 _ = try self.next();
                 if (rk == .err_to_out) {
@@ -460,6 +475,9 @@ const Parser = struct {
                 if (vars.splitAssignment(raw)) |asgn| {
                     try assignments.append(self.a, .{ .name = asgn.name, .value_word = asgn.value });
                     continue;
+                }
+                if (assignments.items.len == 0 and std.mem.eql(u8, raw, "[[")) {
+                    in_double_bracket = true;
                 }
             }
             try words.append(self.a, raw);

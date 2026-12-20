@@ -765,6 +765,66 @@ class BloqueD(unittest.TestCase):
             self.assertFalse((ws / "b.txt").exists())
 
 
+class BloqueM5(unittest.TestCase):
+    def test_source_local_shift_printf_read_type_and_eval(self):
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            act = ws / "activate.sh"
+            act.write_text(
+                "export VIRTUAL_ENV='/tmp/demo-venv'\n"
+                "greet() {\n"
+                "  local msg='inner'\n"
+                "  shift\n"
+                "  printf '%02d:%s:%s\\n' \"$#\" \"$msg\" \"$1\"\n"
+                "}\n"
+            )
+            script = (
+                "msg='outer'\n"
+                f"source '{act}'\n"
+                "greet first second\n"
+                "printf '%s|%s\\n' \"$msg\" \"$VIRTUAL_ENV\"\n"
+                "read -r a b rest <<< '  alpha   beta   gamma delta  '\n"
+                "printf '%s|%s|%s\\n' \"$a\" \"$b\" \"$rest\"\n"
+                "type -t printf\n"
+                "command -v sh\n"
+                "eval 'echo EVAL_OK'\n"
+            )
+            res = invoke("-c", script, cwd=ws)
+            lines = res.stdout.decode().splitlines()
+            self.assertEqual(lines[0], "01:inner:second")
+            self.assertEqual(lines[1], "outer|/tmp/demo-venv")
+            self.assertEqual(lines[2], "alpha|beta|gamma delta")
+            self.assertEqual(lines[3], "builtin")
+            self.assertTrue(lines[4].endswith("/sh"))
+            self.assertEqual(lines[5], "EVAL_OK")
+
+            # Security invariant: eval NEVER bypasses Landlock or policy!
+            res_deny = invoke("-c", "eval 'rm -rf /tmp/should-never-happen'", code=126, cwd=ws)
+            self.assertIn(b"destructive_denied_in_readonly", res_deny.stderr)
+
+    def test_double_bracket_glob_regex_and_non_splitting_at_vector(self):
+        script = (
+            "ver='v2.14.0'\n"
+            "file='console_main.zig'\n"
+            "pat='^v([0-9]+)\\.([0-9]+)\\.([0-9]+)$'\n"
+            "if [[ ( $file == *.zig || $file == *.c ) && $ver =~ $pat ]]; then\n"
+            "  printf 'MATCH:%s.%s.%s\\n' \"$BASH_REMATCH_1\" \"$BASH_REMATCH_2\" \"$BASH_REMATCH_3\"\n"
+            "fi\n"
+            "if [[ $file == '*.zig' ]]; then echo WRONG; else echo LITERAL_OK; fi\n"
+            "if [[ -v ver && ! -v NO_SUCH_VAR_M5 ]]; then echo VAR_OK; fi\n"
+            "count_args() {\n"
+            "  printf 'COUNT=%d FIRST=%s SECOND=%s\\n' \"$#\" \"$1\" \"$2\"\n"
+            "}\n"
+            "set -- 'ISyCo Git' 'two words'\n"
+            "count_args \"$@\"\n"
+        )
+        res = invoke("-c", script)
+        self.assertEqual(
+            res.stdout.decode().splitlines(),
+            ["MATCH:2.14.0", "LITERAL_OK", "VAR_OK", "COUNT=2 FIRST=ISyCo Git SECOND=two words"],
+        )
+
+
 class Terminal(unittest.TestCase):
     def setUp(self):
         self.pid, self.fd = pty.fork()

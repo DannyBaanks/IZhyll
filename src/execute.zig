@@ -18,6 +18,8 @@ const jobs = @import("jobs.zig");
 const trash = @import("trash.zig");
 const dataflow = @import("dataflow.zig");
 const profile = @import("profile.zig");
+const builtins_ext = @import("builtins_ext.zig");
+const test_ext = @import("test_ext.zig");
 const lex = @import("lex.zig");
 const Allocator = std.mem.Allocator;
 const eql = std.mem.eql;
@@ -47,6 +49,7 @@ pub const State = struct {
     jobs_table: jobs.Table,
     aliases: profile.AliasTable,
     traps: profile.TrapTable,
+    local_scopes: builtins_ext.LocalScopeStack = builtins_ext.LocalScopeStack.init(),
     heredocs: []const heredoc.Heredoc = &.{},
     receipts: receipt.Chain = .{},
     receipt_fd: ?c_int = null,
@@ -66,6 +69,7 @@ pub const State = struct {
 
     pub fn deinit(self: *State) void {
         if (self.receipt_fd) |fd| _ = c.close(fd);
+        self.local_scopes.deinit(self.store.allocator);
         self.traps.deinit();
         self.aliases.deinit();
         self.jobs_table.deinit();
@@ -96,6 +100,7 @@ const PreparedCommand = struct {
     plan: contracts.Plan,
     assignments: []const ExpandedAssignment,
     args: []const [:0]const u8,
+    arg_quoted: []const bool = &.{},
     argv: [:null]const ?[*:0]const u8,
     redirects: []const ExpandedRedirect,
 };
@@ -303,28 +308,70 @@ fn prepareSimple(a: Allocator, state: *State, cmd: script.SimpleCommand, cwd: []
         cmd.words;
 
     var args_list: std.ArrayList([:0]const u8) = .empty;
+    var quoted_list: std.ArrayList(bool) = .empty;
     var fields_list: std.ArrayList(contracts.Field) = .empty;
     var provs_list: std.ArrayList(contracts.FieldProvenance) = .empty;
-    for (effective_words) |raw_word| {
+    const is_double_bracket = effective_words.len > 0 and eql(u8, effective_words[0], "[[");
+    const ifs = state.store.get("IFS") orelse (host.env("IFS") orelse " \t\n");
+    for (effective_words, 0..) |raw_word, word_idx| {
+        if (is_double_bracket and (eql(u8, raw_word, "(") or eql(u8, raw_word, ")"))) {
+            const z = try a.dupeZ(u8, raw_word);
+            try args_list.append(a, z);
+            try quoted_list.append(a, false);
+            try fields_list.append(a, .{ .bytes = z, .origin = .literal });
+            try provs_list.append(a, .{});
+            continue;
+        }
+        if (try test_ext.expandPositionalVector(a, raw_word, state.positional, ifs)) |vec_args| {
+            defer test_ext.freeExpandedArgs(a, vec_args);
+            for (vec_args) |va| {
+                const z = try a.dupeZ(u8, va.value);
+                const prov = contracts.FieldProvenance{
+                    .origin = if (va.quoted) .quoted else .parameter,
+                    .has_unquoted_param = !va.quoted,
+                    .has_empty_param = va.value.len == 0,
+                };
+                try args_list.append(a, z);
+                try quoted_list.append(a, va.quoted);
+                try fields_list.append(a, .{ .bytes = z, .origin = prov.origin });
+                try provs_list.append(a, prov);
+            }
+            continue;
+        }
+        const word_is_quoted = std.mem.indexOfAny(u8, raw_word, "'\"") != null;
         const exp = try vars.expandPattern(a, raw_word, ctx);
-        if (glob.hasActiveGlob(exp.atoms)) {
+        if (!is_double_bracket and word_idx > 0 and glob.hasActiveGlob(exp.atoms)) {
             const matches = try glob.expand(a, cwd, exp.atoms);
             var gprov = exp.provenance;
             gprov.origin = .glob;
             gprov.has_glob = true;
             for (matches) |m| {
                 try args_list.append(a, m);
+                try quoted_list.append(a, false);
+                try fields_list.append(a, .{ .bytes = m, .origin = .glob });
+                try provs_list.append(a, gprov);
+            }
+        } else if (!is_double_bracket and word_idx == 0 and glob.hasActiveGlob(exp.atoms)) {
+            const matches = try glob.expand(a, cwd, exp.atoms);
+            var gprov = exp.provenance;
+            gprov.origin = .glob;
+            gprov.has_glob = true;
+            for (matches) |m| {
+                try args_list.append(a, m);
+                try quoted_list.append(a, false);
                 try fields_list.append(a, .{ .bytes = m, .origin = .glob });
                 try provs_list.append(a, gprov);
             }
         } else {
             try args_list.append(a, exp.bytes);
+            try quoted_list.append(a, word_is_quoted);
             try fields_list.append(a, .{ .bytes = exp.bytes, .origin = exp.provenance.origin });
             try provs_list.append(a, exp.provenance);
         }
     }
 
     const args = args_list.items;
+    const arg_quoted = quoted_list.items;
     const fields = fields_list.items;
     const provs = provs_list.items;
     const argv = try a.allocSentinel(?[*:0]const u8, args.len, null);
@@ -355,6 +402,7 @@ fn prepareSimple(a: Allocator, state: *State, cmd: script.SimpleCommand, cwd: []
         .plan = .{ .argv = fields, .decision = .allow },
         .assignments = asgns,
         .args = args,
+        .arg_quoted = arg_quoted,
         .argv = argv,
         .redirects = redirs,
     };
@@ -424,16 +472,26 @@ fn printWorkspaceInfo(state: *const State) void {
     write(1, rec);
 }
 
+const all_builtin_names = [_][]const u8{
+    "true",    "false",   "exit",       "return",      "break",  "continue",
+    "test",    "[",       "[[",         "cd",          "pwd",    "export",
+    "unset",   "set",     "local",      "shift",       "source", ".",
+    "eval",    "exec",    "read",       "printf",      "type",   "command",
+    "jobs",    "fg",      "bg",         "wait",        "kill",   "trash",
+    "undo",    "restore", "trash-list", "trash-purge", "df",     "alias",
+    "unalias", "trap",    "echo",       "workspace",   "policy", "history",
+    "help",
+};
+
 fn isBuiltinName(name: []const u8) bool {
-    const names = [_][]const u8{
-        "true",    "false",   "exit",    "return",     "break",       "continue",
-        "test",    "[",       "cd",      "pwd",        "export",      "unset",
-        "set",     "jobs",    "fg",      "bg",         "wait",        "kill",
-        "trash",   "undo",    "restore", "trash-list", "trash-purge", "df",
-        "alias",   "unalias", "trap",    "echo",       "workspace",   "policy",
-        "history", "help",
-    };
-    for (names) |b| if (eql(u8, name, b)) return true;
+    for (all_builtin_names) |b| if (eql(u8, name, b)) return true;
+    return false;
+}
+
+fn stateVarExistsCallback(ctx_ptr: ?*anyopaque, name: []const u8) bool {
+    const st: *const State = @ptrCast(@alignCast(ctx_ptr orelse return false));
+    if (st.store.get(name) != null) return true;
+    if (host.envSlice(name) != null) return true;
     return false;
 }
 
@@ -505,13 +563,212 @@ fn runSafeDeleteRm(a: Allocator, state: *State, args: []const [:0]const u8) u8 {
     return rc;
 }
 
-fn builtin(a: Allocator, state: *State, args: []const [:0]const u8) !?u8 {
+fn builtin(a: Allocator, state: *State, args: []const [:0]const u8, arg_quoted: []const bool) !?u8 {
     const name = args[0];
     if (eql(u8, name, "true")) return 0;
     if (eql(u8, name, "false")) return 1;
     if (eql(u8, name, "test") or eql(u8, name, "[")) {
         const ok = try test_expr.evaluate(args[1..], eql(u8, name, "["));
         return if (ok) 0 else 1;
+    }
+    if (eql(u8, name, "[[")) {
+        const toks = try a.alloc(test_ext.Token, args.len - 1);
+        for (args[1..], 0..) |arg, idx| {
+            const q = if (idx + 1 < arg_quoted.len) arg_quoted[idx + 1] else false;
+            toks[idx] = .{ .value = arg, .quoted = q };
+        }
+        var res = try test_ext.evaluateExtended(a, toks, .{
+            .var_exists = stateVarExistsCallback,
+            .ctx = state,
+        });
+        defer res.deinit(a);
+        if (res.matched and res.rematch.len > 0) {
+            for (res.rematch, 0..) |cap, idx| {
+                const key = try std.fmt.allocPrint(a, "BASH_REMATCH_{d}", .{idx});
+                try state.store.setLocal(key, cap);
+                if (idx == 0) try state.store.setLocal("BASH_REMATCH", cap);
+            }
+        }
+        return if (res.matched) 0 else 1;
+    }
+    if (eql(u8, name, "printf")) {
+        if (args.len < 2) return error.MissingFormat;
+        const pargs = try a.alloc([]const u8, args.len - 2);
+        for (args[2..], 0..) |arg, idx| pargs[idx] = arg;
+        const formatted = try builtins_ext.formatPrintf(a, args[1], pargs);
+        if (formatted.len > 0) write(1, formatted);
+        return 0;
+    }
+    if (eql(u8, name, "local")) {
+        if (args.len < 2) return error.ExpectedOneVariable;
+        for (args[1..]) |item| {
+            if (std.mem.indexOfScalar(u8, item, '=')) |eq| {
+                const key = item[0..eq];
+                const val = item[eq + 1 ..];
+                try state.local_scopes.declareLocal(state.store.allocator, &state.store, key, val);
+            } else {
+                try state.local_scopes.declareLocal(state.store.allocator, &state.store, item, null);
+            }
+        }
+        return 0;
+    }
+    if (eql(u8, name, "shift")) {
+        if (args.len > 2) return error.UnexpectedArgument;
+        const cnt: ?[]const u8 = if (args.len == 2) args[1] else null;
+        state.positional = builtins_ext.computeShift(state.positional, cnt) catch return 1;
+        return 0;
+    }
+    if (eql(u8, name, "read")) {
+        const rargs = try a.alloc([]const u8, args.len - 1);
+        for (args[1..], 0..) |arg, idx| rargs[idx] = arg;
+        const opts = try builtins_ext.parseReadArgs(rargs);
+        if (opts.prompt) |pr| write(2, pr);
+        const line_res = try builtins_ext.readLineFromFd(a, 0, opts.raw, opts.max_chars);
+        const ifs = state.store.get("IFS") orelse (host.env("IFS") orelse " \t\n");
+        const fields = try builtins_ext.splitReadFields(a, line_res.line, ifs, opts.var_names.len);
+        for (opts.var_names, 0..) |vname, idx| {
+            const val = if (idx < fields.len) fields[idx] else "";
+            try state.store.setLocal(vname, val);
+        }
+        return if (line_res.eof and line_res.line.len == 0) 1 else 0;
+    }
+    if (eql(u8, name, "source") or eql(u8, name, ".")) {
+        if (args.len < 2) return error.UnexpectedArgument;
+        var cwd_buf: [4096]u8 = undefined;
+        const cwd = currentDir(&cwd_buf);
+        const path_env = host.env("PATH") orelse "/usr/bin:/bin";
+        const loaded = builtins_ext.readSourceFile(a, cwd, path_env, args[1]) catch |err| {
+            write(2, "izhyll: source: ");
+            write(2, @errorName(err));
+            write(2, "\n");
+            return 1;
+        };
+        const saved_pos = state.positional;
+        if (args.len > 2) {
+            const src_args = try a.alloc([]const u8, args.len - 2);
+            for (args[2..], 0..) |arg, idx| src_args[idx] = arg;
+            state.positional = src_args;
+        }
+        defer {
+            state.positional = saved_pos;
+            state.returning = false;
+        }
+        try evaluate(a, state, loaded.contents);
+        return state.status;
+    }
+    if (eql(u8, name, "eval")) {
+        if (args.len < 2) return 0;
+        var joined: std.ArrayList(u8) = .empty;
+        for (args[1..], 0..) |arg, idx| {
+            if (idx != 0) try joined.append(a, ' ');
+            try joined.appendSlice(a, arg);
+        }
+        try evaluate(a, state, joined.items);
+        return state.status;
+    }
+    if (eql(u8, name, "type") or eql(u8, name, "command")) {
+        const is_command = eql(u8, name, "command");
+        var short_mode = false;
+        var verbose_mode = false;
+        var start_idx: usize = 1;
+        while (start_idx < args.len and args[start_idx].len > 1 and args[start_idx][0] == '-') : (start_idx += 1) {
+            const flag = args[start_idx];
+            if (eql(u8, flag, "--")) {
+                start_idx += 1;
+                break;
+            }
+            if (!is_command and eql(u8, flag, "-t")) {
+                short_mode = true;
+            } else if (is_command and eql(u8, flag, "-v")) {
+                short_mode = true;
+            } else if (is_command and eql(u8, flag, "-V")) {
+                verbose_mode = true;
+            } else {
+                break;
+            }
+        }
+        if (start_idx >= args.len) return 0;
+
+        var fn_names: std.ArrayList([]const u8) = .empty;
+        var fn_it = state.functions.keyIterator();
+        while (fn_it.next()) |k| try fn_names.append(a, k.*);
+        const AliasEntry = std.meta.Child(@FieldType(builtins_ext.LookupTables, "aliases"));
+        const alias_entries = try a.alloc(AliasEntry, state.aliases.map.count());
+        var a_it = state.aliases.map.iterator();
+        var ai: usize = 0;
+        while (a_it.next()) |kv| : (ai += 1) {
+            alias_entries[ai] = .{ .name = kv.key_ptr.*, .value = kv.value_ptr.* };
+        }
+        const tables = builtins_ext.LookupTables{
+            .builtins = &all_builtin_names,
+            .functions = fn_names.items,
+            .aliases = alias_entries,
+            .path_env = host.env("PATH") orelse "/usr/bin:/bin",
+        };
+
+        if (is_command and !short_mode and !verbose_mode) {
+            const sub_args = args[start_idx..];
+            const sub_quoted = if (start_idx < arg_quoted.len) arg_quoted[start_idx..] else &[_]bool{};
+            if (try builtin(a, state, sub_args, sub_quoted)) |brc| return brc;
+            const sub_argv = try a.allocSentinel(?[*:0]const u8, sub_args.len, null);
+            for (sub_args, 0..) |sa, i| sub_argv[i] = sa.ptr;
+            const pid = c.fork();
+            if (pid < 0) return error.Fork;
+            if (pid == 0) {
+                detachChildReceipts(state);
+                c._exit(external(a, .{
+                    .plan = .{ .argv = &.{}, .decision = .allow },
+                    .assignments = &.{},
+                    .args = sub_args,
+                    .argv = sub_argv,
+                    .redirects = &.{},
+                }));
+            }
+            return wait(pid);
+        }
+
+        var rc: u8 = 0;
+        for (args[start_idx..]) |target| {
+            const kind = try builtins_ext.lookupCommand(a, target, tables, is_command);
+            if (kind == .not_found) {
+                if (!short_mode) {
+                    write(2, "izhyll: not found: ");
+                    write(2, target);
+                    write(2, "\n");
+                }
+                rc = 1;
+                continue;
+            }
+            if (is_command and short_mode) {
+                switch (kind) {
+                    .external => |p| write(1, p),
+                    else => write(1, target),
+                }
+                write(1, "\n");
+            } else {
+                const out_line = try builtins_ext.formatTypeLine(a, target, kind, short_mode);
+                if (out_line.len > 0) {
+                    write(1, out_line);
+                    write(1, "\n");
+                }
+            }
+        }
+        return rc;
+    }
+    if (eql(u8, name, "exec")) {
+        if (args.len < 2) return 0;
+        const sub_args = args[1..];
+        const sub_argv = try a.allocSentinel(?[*:0]const u8, sub_args.len, null);
+        for (sub_args, 0..) |sa, i| sub_argv[i] = sa.ptr;
+        const code = external(a, .{
+            .plan = .{ .argv = &.{}, .decision = .allow },
+            .assignments = &.{},
+            .args = sub_args,
+            .argv = sub_argv,
+            .redirects = &.{},
+        });
+        state.exiting = true;
+        return code;
     }
     if (eql(u8, name, "exit")) {
         if (args.len > 2) return error.ExpectedExitCode;
@@ -950,7 +1207,9 @@ fn runFunction(a: Allocator, state: *State, func_body: *const script.Node, cmd: 
 
     state.positional = fn_args;
     state.call_depth += 1;
+    try state.local_scopes.pushScope(state.store.allocator);
     defer {
+        state.local_scopes.popScope(state.store.allocator, &state.store);
         state.call_depth -= 1;
         state.positional = saved_pos;
         state.returning = false;
@@ -982,7 +1241,7 @@ fn runFunction(a: Allocator, state: *State, func_body: *const script.Node, cmd: 
 
 fn runSingleBuiltinWithRedirects(a: Allocator, state: *State, cmd: PreparedCommand) anyerror!?u8 {
     if (cmd.assignments.len != 0) return null;
-    if (cmd.redirects.len == 0) return builtin(a, state, cmd.args);
+    if (cmd.redirects.len == 0) return builtin(a, state, cmd.args, cmd.arg_quoted);
     if (!isBuiltinName(cmd.args[0])) return null;
 
     const saved0 = try host.dupCloexec(0);
@@ -1001,7 +1260,7 @@ fn runSingleBuiltinWithRedirects(a: Allocator, state: *State, cmd: PreparedComma
         _ = c.close(saved2);
     }
     try applyRedirects(cmd.redirects);
-    return builtin(a, state, cmd.args);
+    return builtin(a, state, cmd.args, cmd.arg_quoted);
 }
 
 fn runPreparedSimplePipeline(a: Allocator, state: *State, commands: []const PreparedCommand) anyerror!u8 {
@@ -1089,7 +1348,7 @@ fn runPreparedSimplePipeline(a: Allocator, state: *State, commands: []const Prep
                 c._exit(code);
             }
             if (commands.len != 1 or cmd.assignments.len != 0) {
-                if (builtin(a, state, cmd.args) catch |err| {
+                if (builtin(a, state, cmd.args, cmd.arg_quoted) catch |err| {
                     write(2, @errorName(err));
                     write(2, "\n");
                     c._exit(2);

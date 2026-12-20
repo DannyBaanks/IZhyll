@@ -7,6 +7,7 @@ const policy = @import("policy.zig");
 const sandbox = @import("sandbox.zig");
 const agent = @import("agent.zig");
 const profile = @import("profile.zig");
+const completion = @import("completion.zig");
 const eql = std.mem.eql;
 const max_input = 256 * 1024;
 
@@ -81,7 +82,24 @@ fn interactive(state: *engine.State) u8 {
     c.rl_catch_signals = 0;
     c.rl_event_hook = pollInterrupt;
     c.using_history();
-    c.stifle_history(500);
+    c.stifle_history(2000);
+    const hist_alloc = std.heap.page_allocator;
+    var hist_store = completion.HistoryStore.init(completion.default_max_entries);
+    defer hist_store.deinit(hist_alloc);
+    const hist_path: ?[]u8 = if (host.env("HOME")) |home|
+        completion.defaultHistoryPath(hist_alloc, home) catch null
+    else
+        null;
+    defer if (hist_path) |p| hist_alloc.free(p);
+    if (hist_path) |p| {
+        _ = hist_store.loadFromFile(hist_alloc, p) catch 0;
+        for (hist_store.entries.items) |entry| {
+            if (hist_alloc.dupeZ(u8, entry)) |z| {
+                defer hist_alloc.free(z);
+                c.add_history(z.ptr);
+            } else |_| {}
+        }
+    }
     state.interactive = true;
     host.write(2, "IZhyll  |  Landlock:");
     host.write(2, @tagName(state.scope.mode));
@@ -109,7 +127,16 @@ fn interactive(state: *engine.State) u8 {
             state.status = report(error.InputTooLong);
             continue;
         }
-        if (line[0] != ' ') c.add_history(raw);
+        if (line[0] != ' ') {
+            if (completion.sanitizeHistoryLine(hist_alloc, line)) |sanitized| {
+                defer hist_alloc.free(sanitized);
+                if (hist_alloc.dupeZ(u8, sanitized)) |z| {
+                    defer hist_alloc.free(z);
+                    c.add_history(z.ptr);
+                } else |_| {}
+            } else |_| {}
+            _ = hist_store.record(hist_alloc, line, hist_path) catch false;
+        }
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         engine.evaluate(arena.allocator(), state, line) catch |err| {
