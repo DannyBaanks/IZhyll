@@ -650,6 +650,121 @@ class BloqueC(unittest.TestCase):
         self.assertEqual(res.stdout.decode().splitlines(), ["bg-done", "after:0", "killed:143"])
 
 
+class BloqueD(unittest.TestCase):
+    def test_safe_trash_undo_and_safe_delete_mode(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            sibling = base / "ISyCo"
+            ws = base / "ISyCo Git" / "ws"
+            sibling.mkdir(parents=True)
+            ws.mkdir(parents=True)
+            (sibling / "precious.txt").write_text("vault")
+            f1 = ws / "notes.txt"
+            f1.write_text("important notes\n")
+            d1 = ws / "sub"
+            d1.mkdir()
+            (d1 / "a.txt").write_text("nested\n")
+
+            # Readonly & workspace_safe refuse trash.
+            invoke("-c", "trash notes.txt", code=126, cwd=ws)
+            invoke("--workspace", str(ws), "-c", "trash notes.txt", code=126, cwd=ws)
+            self.assertTrue(f1.exists())
+
+            # Sibling outside workspace is refused.
+            invoke("--workspace-dev", str(ws), "-c", 'trash "../../ISyCo/precious.txt"', code=126, cwd=ws)
+            self.assertTrue((sibling / "precious.txt").exists())
+
+            # Trash + list + undo restores exact bytes.
+            out = invoke(
+                "--workspace-dev", str(ws),
+                "-c", "trash notes.txt && trash-list && test ! -f notes.txt && undo && cat notes.txt",
+                cwd=ws,
+            ).stdout.decode()
+            self.assertIn("trashed t0001", out)
+            self.assertIn("restored t0001", out)
+            self.assertIn("important notes", out)
+
+            # --safe-delete routes quoted `rm -rf` inside workspace_dev to bounded trash so `undo` recovers it!
+            invoke(
+                "--workspace-dev", str(ws), "--safe-delete",
+                "-c", 'rm -rf "sub" && test ! -d sub && undo && cat sub/a.txt',
+                cwd=ws,
+            )
+            self.assertEqual((d1 / "a.txt").read_text(), "nested\n")
+
+            # trash-purge cleans bounded trash cleanly.
+            res_p = invoke(
+                "--workspace-dev", str(ws),
+                "-c", "trash notes.txt && trash-purge 0 && trash-list",
+                cwd=ws,
+            )
+            self.assertIn(b"purged=1 kept=0", res_p.stdout)
+            self.assertIn(b"(trash empty)", res_p.stdout)
+
+    def test_dataflow_pipelines_in_readonly_landlock(self):
+        script_src = (
+            "cat <<'CSV' | df from-csv | df where score '>=' 80 | df sort-by --desc score | df select name score | df to-csv\n"
+            "name,team,score\n"
+            "alice,core,95\n"
+            "bob,core,70\n"
+            "\"ISyCo Git\",sec,100\n"
+            "CSV\n"
+        )
+        res = invoke("-c", script_src)
+        self.assertEqual(
+            res.stdout.decode().splitlines(),
+            ["name,score", "ISyCo Git,100", "alice,95"],
+        )
+
+        # Stats & group-count & table over real JSONL receipts in readonly Landlock!
+        with tempfile.TemporaryDirectory() as td:
+            rpath = Path(td) / "audit.jsonl"
+            invoke("--receipts", str(rpath), "-c", "echo ok", code=0)
+            invoke("--receipts", str(rpath), "-c", "rm nope", code=126)
+            res_df = invoke(
+                "-c",
+                f'cat "{rpath}" | df where decision == deny | df select seq decision exit_code | df to-table',
+            )
+            txt = res_df.stdout.decode()
+            self.assertIn("decision", txt)
+            self.assertIn("deny", txt)
+            self.assertIn("126", txt)
+
+    def test_aliases_traps_and_declarative_profile(self):
+        # Aliases (including in pipelines) + unalias + EXIT & ERR traps.
+        cmd = (
+            "trap 'echo on-exit' EXIT\n"
+            "trap 'echo on-err' ERR\n"
+            "alias hi='echo hola'\n"
+            "hi mundo | tr a-z A-Z\n"
+            "unalias hi\n"
+            "false\n"
+            "true\n"
+        )
+        res = invoke("-c", cmd)
+        self.assertEqual(res.stdout.decode().splitlines(), ["HOLA MUNDO", "on-err", "on-exit"])
+
+        # Declarative .izhyll.json profile: enables safe_delete + workspace_dev when opted in,
+        # but NEVER weakens an explicit --readonly CLI flag!
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            prof = ws / ".izhyll.json"
+            prof.write_text(json.dumps({
+                "mode": "workspace_dev",
+                "safe_delete": True,
+            }))
+            (ws / "a.txt").write_text("saved\n")
+
+            # Profile opts into workspace_dev + safe_delete -> rm routes to trash and undo recovers it.
+            invoke("--profile", str(prof), "-c", 'rm "a.txt" && undo && cat a.txt', cwd=ws)
+            self.assertTrue((ws / "a.txt").exists())
+
+            # Explicit --readonly wins over profile's workspace_dev (monotonic tightening!).
+            res_ro = invoke("--readonly", "--profile", str(prof), "-c", "echo nope > b.txt", code=126, cwd=ws)
+            self.assertIn(b"redirect_denied_in_readonly", res_ro.stderr)
+            self.assertFalse((ws / "b.txt").exists())
+
+
 class Terminal(unittest.TestCase):
     def setUp(self):
         self.pid, self.fd = pty.fork()

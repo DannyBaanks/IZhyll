@@ -6,6 +6,7 @@ const contracts = @import("contracts.zig");
 const policy = @import("policy.zig");
 const sandbox = @import("sandbox.zig");
 const agent = @import("agent.zig");
+const profile = @import("profile.zig");
 const eql = std.mem.eql;
 const max_input = 256 * 1024;
 
@@ -19,6 +20,8 @@ const usage =
     \\  -W / --workspace-dev DIR   Allow dev work inside DIR; outside DIR stays read-only at kernel level,
     \\                             and unquoted/empty/outside-scope deletions are still denied.
     \\  --allow-write DIR          Add an extra writable root (repeatable).
+    \\  --safe-delete              Route approved `rm` targets inside workspace_dev to bounded safe-trash.
+    \\  --profile PATH             Load declarative `.izhyll.json` workspace policy (never weakens CLI mode).
     \\  --receipts PATH            Append SHA-256 hash-chained JSONL execution receipts (O_CLOEXEC).
     \\  --agent                    Run structured JSONL v1 agent protocol over stdin/stdout inside Landlock.
     \\
@@ -151,6 +154,9 @@ fn canonicalRoot(a: std.mem.Allocator, raw: []const u8) ![:0]const u8 {
 
 fn session(a: std.mem.Allocator, args: []const [:0]const u8) !u8 {
     var mode: contracts.SecurityMode = .readonly;
+    var cli_mode_explicit = false;
+    var safe_delete = false;
+    var profile_path: ?[:0]const u8 = null;
     var raw_roots: std.ArrayList([]const u8) = .empty;
     var receipt_path: ?[:0]const u8 = null;
     var force = false;
@@ -167,24 +173,41 @@ fn session(a: std.mem.Allocator, args: []const [:0]const u8) !u8 {
             return 0;
         }
         if (eql(u8, arg, "--version")) {
-            host.write(1, "IZhyll 0.4.0-dev (Linux, Landlock, Provenance Policy, Bloque C)\n");
+            host.write(1, "IZhyll 1.0.0-rc1 (Linux, Landlock, Provenance Policy, Bloques A-D)\n");
             return 0;
         }
         if (eql(u8, arg, "--agent")) {
             agent_mode = true;
             continue;
         }
+        if (eql(u8, arg, "--safe-delete")) {
+            safe_delete = true;
+            continue;
+        }
+        if (eql(u8, arg, "--profile")) {
+            i += 1;
+            if (i >= args.len) return error.BadArguments;
+            profile_path = args[i];
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--profile=")) {
+            profile_path = try a.dupeZ(u8, arg["--profile=".len..]);
+            continue;
+        }
         if (eql(u8, arg, "--readonly")) {
             mode = .readonly;
+            cli_mode_explicit = true;
             continue;
         }
         if (eql(u8, arg, "-w")) {
             if (mode == .readonly) mode = .workspace_safe;
+            cli_mode_explicit = true;
             try raw_roots.append(a, ".");
             continue;
         }
         if (eql(u8, arg, "-W")) {
             mode = .workspace_dev;
+            cli_mode_explicit = true;
             try raw_roots.append(a, ".");
             continue;
         }
@@ -192,11 +215,13 @@ fn session(a: std.mem.Allocator, args: []const [:0]const u8) !u8 {
             i += 1;
             if (i >= args.len) return error.BadArguments;
             if (mode == .readonly) mode = .workspace_safe;
+            cli_mode_explicit = true;
             try raw_roots.append(a, args[i]);
             continue;
         }
         if (std.mem.startsWith(u8, arg, "--workspace=")) {
             if (mode == .readonly) mode = .workspace_safe;
+            cli_mode_explicit = true;
             try raw_roots.append(a, arg["--workspace=".len..]);
             continue;
         }
@@ -204,11 +229,13 @@ fn session(a: std.mem.Allocator, args: []const [:0]const u8) !u8 {
             i += 1;
             if (i >= args.len) return error.BadArguments;
             mode = .workspace_dev;
+            cli_mode_explicit = true;
             try raw_roots.append(a, args[i]);
             continue;
         }
         if (std.mem.startsWith(u8, arg, "--workspace-dev=")) {
             mode = .workspace_dev;
+            cli_mode_explicit = true;
             try raw_roots.append(a, arg["--workspace-dev=".len..]);
             continue;
         }
@@ -259,6 +286,25 @@ fn session(a: std.mem.Allocator, args: []const [:0]const u8) !u8 {
     const tty = c.isatty(0) == 1;
     if (force and !tty) return error.TerminalRequired;
 
+    // Load optional declarative `.izhyll.json` profile BEFORE Landlock restriction.
+    var loaded_profile: ?profile.Profile = null;
+    defer if (loaded_profile) |*p| p.deinit(a);
+    if (profile_path) |pp| {
+        const raw_json = try script(a, pp);
+        const ws_base = try canonicalRoot(a, if (raw_roots.items.len > 0) raw_roots.items[0] else ".");
+        const prof = try profile.parseProfile(a, raw_json, ws_base);
+        loaded_profile = prof;
+        mode = profile.effectiveMode(mode, cli_mode_explicit, prof.mode);
+        if (prof.safe_delete) safe_delete = true;
+        if (receipt_path == null) {
+            if (prof.receipts) |pr| receipt_path = try a.dupeZ(u8, pr);
+        }
+        for (prof.allow_write) |aw| try raw_roots.append(a, aw);
+        if (mode != .readonly and raw_roots.items.len == 0) {
+            try raw_roots.append(a, ws_base);
+        }
+    }
+
     // Resolve workspace roots & open receipt file BEFORE Landlock restriction.
     var roots_z: std.ArrayList([:0]const u8) = .empty;
     var roots_slice: std.ArrayList([]const u8) = .empty;
@@ -270,6 +316,7 @@ fn session(a: std.mem.Allocator, args: []const [:0]const u8) !u8 {
 
     var state = engine.State.init(a);
     defer state.deinit();
+    state.safe_delete = safe_delete;
 
     if (receipt_path) |rp| {
         state.receipt_fd = try host.openReceiptFile(rp.ptr);
@@ -277,6 +324,9 @@ fn session(a: std.mem.Allocator, args: []const [:0]const u8) !u8 {
 
     var protected: std.ArrayList([]const u8) = .empty;
     try protected.append(a, "/");
+    if (loaded_profile) |prof| {
+        for (prof.protected_paths) |p| try protected.append(a, p);
+    }
     if (host.env("HOME")) |home| {
         const home_is_root = for (roots_slice.items) |r| {
             if (eql(u8, r, home)) break true;
@@ -318,6 +368,7 @@ fn session(a: std.mem.Allocator, args: []const [:0]const u8) !u8 {
             state.positional = positional.items[1..];
         }
         try engine.evaluate(a, &state, text);
+        engine.runExitTrap(a, &state);
         return state.status;
     }
     if (script_path) |sp| {
@@ -325,12 +376,18 @@ fn session(a: std.mem.Allocator, args: []const [:0]const u8) !u8 {
         state.positional = positional.items;
         const input = try script(a, sp);
         try engine.evaluate(a, &state, input);
+        engine.runExitTrap(a, &state);
         return state.status;
     }
-    if (tty or force) return interactive(&state);
+    if (tty or force) {
+        const rc = interactive(&state);
+        engine.runExitTrap(a, &state);
+        return rc;
+    }
 
     const input = try script(a, null);
     try engine.evaluate(a, &state, input);
+    engine.runExitTrap(a, &state);
     return state.status;
 }
 

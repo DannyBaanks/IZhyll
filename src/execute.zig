@@ -15,6 +15,10 @@ const test_expr = @import("test_expr.zig");
 const receipt = @import("receipt.zig");
 const heredoc = @import("heredoc.zig");
 const jobs = @import("jobs.zig");
+const trash = @import("trash.zig");
+const dataflow = @import("dataflow.zig");
+const profile = @import("profile.zig");
+const lex = @import("lex.zig");
 const Allocator = std.mem.Allocator;
 const eql = std.mem.eql;
 
@@ -26,7 +30,9 @@ pub const State = struct {
     returning: bool = false,
     errexit_triggered: bool = false,
     in_condition: bool = false,
+    in_trap: bool = false,
     interactive: bool = false,
+    safe_delete: bool = false,
     break_levels: u32 = 0,
     continue_levels: u32 = 0,
     loop_depth: u32 = 0,
@@ -39,6 +45,8 @@ pub const State = struct {
     positional_arena: std.heap.ArenaAllocator,
     functions: std.StringHashMapUnmanaged(*const script.Node) = .empty,
     jobs_table: jobs.Table,
+    aliases: profile.AliasTable,
+    traps: profile.TrapTable,
     heredocs: []const heredoc.Heredoc = &.{},
     receipts: receipt.Chain = .{},
     receipt_fd: ?c_int = null,
@@ -51,11 +59,15 @@ pub const State = struct {
             .func_arena = std.heap.ArenaAllocator.init(allocator),
             .positional_arena = std.heap.ArenaAllocator.init(allocator),
             .jobs_table = jobs.Table.init(allocator),
+            .aliases = profile.AliasTable.init(allocator),
+            .traps = profile.TrapTable.init(allocator),
         };
     }
 
     pub fn deinit(self: *State) void {
         if (self.receipt_fd) |fd| _ = c.close(fd);
+        self.traps.deinit();
+        self.aliases.deinit();
         self.jobs_table.deinit();
         self.functions.deinit(self.store.allocator);
         self.positional_arena.deinit();
@@ -175,6 +187,20 @@ pub fn pollAndPrintJobs(a: Allocator, state: *State) void {
     if (notes.len > 0) write(2, notes);
 }
 
+pub fn runExitTrap(a: Allocator, state: *State) void {
+    if (state.in_trap) return;
+    const cmd = state.traps.get(.exit) orelse return;
+    const saved_status = state.status;
+    state.in_trap = true;
+    state.exiting = false;
+    state.errexit_triggered = false;
+    defer {
+        state.in_trap = false;
+        state.status = saved_status;
+    }
+    evaluate(a, state, cmd) catch {};
+}
+
 fn makeLookupCtx(state: *State) vars.LookupContext {
     return .{
         .store = &state.store,
@@ -238,6 +264,27 @@ fn expandRedirects(a: Allocator, state: *State, raw_redirs: []const script.Redir
     return redirs;
 }
 
+fn isPlainAliasWord(w: []const u8) bool {
+    if (w.len == 0) return false;
+    for (w) |ch| {
+        if (ch == '\'' or ch == '"' or ch == '\\' or ch == '$' or ch == '`') return false;
+    }
+    return true;
+}
+
+fn expandAliasWords(a: Allocator, state: *const State, raw_words: []const []const u8) anyerror![]const []const u8 {
+    if (raw_words.len == 0 or !isPlainAliasWord(raw_words[0])) return raw_words;
+    const resolved = try state.aliases.resolveFirstWord(a, raw_words[0]) orelse return raw_words;
+    var out: std.ArrayList([]const u8) = .empty;
+    var lx: lex.Lexer = .{ .input = resolved };
+    while (try lx.next()) |tok| {
+        if (tok.kind != .word) return error.InvalidAliasExpansion;
+        try out.append(a, resolved[tok.start..tok.end]);
+    }
+    for (raw_words[1..]) |w| try out.append(a, w);
+    return out.items;
+}
+
 fn prepareSimple(a: Allocator, state: *State, cmd: script.SimpleCommand, cwd: []const u8) anyerror!PreparedCommand {
     const ctx = makeLookupCtx(state);
 
@@ -250,10 +297,15 @@ fn prepareSimple(a: Allocator, state: *State, cmd: script.SimpleCommand, cwd: []
         };
     }
 
+    const effective_words = if (cmd.assignments.len == 0)
+        try expandAliasWords(a, state, cmd.words)
+    else
+        cmd.words;
+
     var args_list: std.ArrayList([:0]const u8) = .empty;
     var fields_list: std.ArrayList(contracts.Field) = .empty;
     var provs_list: std.ArrayList(contracts.FieldProvenance) = .empty;
-    for (cmd.words) |raw_word| {
+    for (effective_words) |raw_word| {
         const exp = try vars.expandPattern(a, raw_word, ctx);
         if (glob.hasActiveGlob(exp.atoms)) {
             const matches = try glob.expand(a, cwd, exp.atoms);
@@ -374,13 +426,83 @@ fn printWorkspaceInfo(state: *const State) void {
 
 fn isBuiltinName(name: []const u8) bool {
     const names = [_][]const u8{
-        "true", "false",     "exit",   "return",  "break",  "continue",
-        "test", "[",         "cd",     "pwd",     "export", "unset",
-        "set",  "jobs",      "fg",     "bg",      "wait",   "kill",
-        "echo", "workspace", "policy", "history", "help",
+        "true",    "false",   "exit",    "return",     "break",       "continue",
+        "test",    "[",       "cd",      "pwd",        "export",      "unset",
+        "set",     "jobs",    "fg",      "bg",         "wait",        "kill",
+        "trash",   "undo",    "restore", "trash-list", "trash-purge", "df",
+        "alias",   "unalias", "trap",    "echo",       "workspace",   "policy",
+        "history", "help",
     };
     for (names) |b| if (eql(u8, name, b)) return true;
     return false;
+}
+
+fn activeWorkspaceRoot(state: *const State) ?[]const u8 {
+    if (state.scope.delete_roots.len > 0) return state.scope.delete_roots[0];
+    if (state.scope.write_roots.len > 0) return state.scope.write_roots[0];
+    return null;
+}
+
+fn readAllStdin(a: Allocator, max_bytes: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var chunk: [4096]u8 = undefined;
+    while (true) {
+        const rc = std.os.linux.read(0, &chunk, chunk.len);
+        const e = std.os.linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) break;
+        if (out.items.len + rc > max_bytes) return error.InputTooLarge;
+        try out.appendSlice(a, chunk[0..rc]);
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn baseName(path: []const u8) []const u8 {
+    if (std.mem.lastIndexOfScalar(u8, path, '/')) |i| return path[i + 1 ..];
+    return path;
+}
+
+fn runSafeDeleteRm(a: Allocator, state: *State, args: []const [:0]const u8) u8 {
+    const ws_root = activeWorkspaceRoot(state) orelse {
+        write(2, "izhyll: safe-delete requires workspace_dev\n");
+        return 126;
+    };
+    var cwd_buf: [4096]u8 = undefined;
+    const cwd = currentDir(&cwd_buf);
+    var force_flag = false;
+    var opts_done = false;
+    var had_target = false;
+    var rc: u8 = 0;
+
+    for (args[1..]) |arg| {
+        if (!opts_done) {
+            if (eql(u8, arg, "--")) {
+                opts_done = true;
+                continue;
+            }
+            if (arg.len > 1 and arg[0] == '-') {
+                if (eql(u8, arg, "--force") or (arg[1] != '-' and std.mem.indexOfScalar(u8, arg[1..], 'f') != null)) {
+                    force_flag = true;
+                }
+                continue;
+            }
+        }
+        had_target = true;
+        const entry = trash.trashPath(a, state.scope, ws_root, cwd, arg, host.nowMillis()) catch |err| {
+            if (err == error.TargetNotFound and force_flag) continue;
+            write(2, "izhyll: safe-delete: ");
+            write(2, @errorName(err));
+            write(2, ": ");
+            write(2, arg);
+            write(2, "\n");
+            rc = if (err == error.TrashDeniedInMode or err == error.TargetOutsideWorkspace or err == error.ProtectedTarget) 126 else 1;
+            continue;
+        };
+        defer trash.freeEntry(a, entry);
+    }
+    if (!had_target and !force_flag) return 1;
+    return rc;
 }
 
 fn builtin(a: Allocator, state: *State, args: []const [:0]const u8) !?u8 {
@@ -579,6 +701,165 @@ fn builtin(a: Allocator, state: *State, args: []const [:0]const u8) !?u8 {
         }
         return rc;
     }
+    if (eql(u8, name, "trash")) {
+        if (args.len < 2) return error.UnexpectedArgument;
+        const ws_root = activeWorkspaceRoot(state) orelse {
+            write(2, "izhyll: trash: TrashDeniedInMode\n");
+            return 126;
+        };
+        var cwd_buf: [4096]u8 = undefined;
+        const cwd = currentDir(&cwd_buf);
+        var rc: u8 = 0;
+        for (args[1..]) |target| {
+            const entry = trash.trashPath(a, state.scope, ws_root, cwd, target, host.nowMillis()) catch |err| {
+                write(2, "izhyll: trash: ");
+                write(2, @errorName(err));
+                write(2, ": ");
+                write(2, target);
+                write(2, "\n");
+                rc = if (err == error.TrashDeniedInMode or err == error.TargetOutsideWorkspace or err == error.ProtectedTarget) 126 else 1;
+                continue;
+            };
+            defer trash.freeEntry(a, entry);
+            const msg = try std.fmt.allocPrint(a, "trashed {s} {s}\n", .{ entry.id, entry.original_path });
+            write(1, msg);
+        }
+        return rc;
+    }
+    if (eql(u8, name, "undo") or eql(u8, name, "restore")) {
+        const ws_root = activeWorkspaceRoot(state) orelse {
+            write(2, "izhyll: restore: no active workspace\n");
+            return 1;
+        };
+        var force_overwrite = false;
+        var target_id: []const u8 = "last";
+        var idx: usize = 1;
+        while (idx < args.len) : (idx += 1) {
+            if (eql(u8, args[idx], "--force") or eql(u8, args[idx], "-f")) {
+                force_overwrite = true;
+            } else {
+                target_id = args[idx];
+            }
+        }
+        const res = trash.restoreEntry(a, ws_root, target_id, force_overwrite) catch |err| {
+            write(2, "izhyll: restore: ");
+            write(2, @errorName(err));
+            write(2, "\n");
+            return 1;
+        };
+        defer a.free(res.id);
+        defer a.free(res.restored_path);
+        const msg = try std.fmt.allocPrint(a, "restored {s} -> {s}\n", .{ res.id, res.restored_path });
+        write(1, msg);
+        return 0;
+    }
+    if (eql(u8, name, "trash-list")) {
+        if (args.len != 1) return error.UnexpectedArgument;
+        const ws_root = activeWorkspaceRoot(state) orelse {
+            write(1, "(trash empty)\n");
+            return 0;
+        };
+        const entries = trash.listEntries(a, ws_root, false) catch |err| {
+            write(2, "izhyll: trash-list: ");
+            write(2, @errorName(err));
+            write(2, "\n");
+            return 1;
+        };
+        defer trash.freeEntries(a, entries);
+        const text = try trash.formatList(a, entries);
+        write(1, text);
+        return 0;
+    }
+    if (eql(u8, name, "trash-purge")) {
+        if (args.len > 2) return error.UnexpectedArgument;
+        const ws_root = activeWorkspaceRoot(state) orelse {
+            write(2, "izhyll: trash-purge: no active workspace\n");
+            return 1;
+        };
+        const keep_last: usize = if (args.len == 2) try std.fmt.parseInt(usize, args[1], 10) else 0;
+        const rep = trash.purgeTrash(a, ws_root, keep_last) catch |err| {
+            write(2, "izhyll: trash-purge: ");
+            write(2, @errorName(err));
+            write(2, "\n");
+            return 1;
+        };
+        const msg = try std.fmt.allocPrint(a, "purged={d} kept={d} freed={d}B\n", .{ rep.removed_count, rep.kept_count, rep.freed_bytes });
+        write(1, msg);
+        return 0;
+    }
+    if (eql(u8, name, "df")) {
+        const raw_args = try a.alloc([]const u8, args.len - 1);
+        for (args[1..], 0..) |arg, idx| raw_args[idx] = arg;
+        const need_stdin = raw_args.len > 0 and !eql(u8, raw_args[0], "help");
+        const stdin_bytes: []u8 = if (need_stdin) try readAllStdin(a, dataflow.max_input_bytes) else try a.alloc(u8, 0);
+        const out = dataflow.run(a, raw_args, stdin_bytes) catch |err| {
+            write(2, "izhyll: df: ");
+            write(2, @errorName(err));
+            write(2, "\n");
+            return 2;
+        };
+        write(1, out);
+        return 0;
+    }
+    if (eql(u8, name, "alias")) {
+        if (args.len == 1) {
+            const text = try state.aliases.formatList(a);
+            if (text.len > 0) write(1, text);
+            return 0;
+        }
+        var rc: u8 = 0;
+        for (args[1..]) |item| {
+            if (std.mem.indexOfScalar(u8, item, '=')) |eq| {
+                state.aliases.set(item[0..eq], item[eq + 1 ..]) catch |err| {
+                    write(2, "izhyll: alias: ");
+                    write(2, @errorName(err));
+                    write(2, "\n");
+                    rc = 1;
+                };
+            } else if (state.aliases.get(item)) |val| {
+                const msg = try std.fmt.allocPrint(a, "alias {s}='{s}'\n", .{ item, val });
+                write(1, msg);
+            } else {
+                write(2, "izhyll: alias: not found: ");
+                write(2, item);
+                write(2, "\n");
+                rc = 1;
+            }
+        }
+        return rc;
+    }
+    if (eql(u8, name, "unalias")) {
+        if (args.len < 2) return error.UnexpectedArgument;
+        var rc: u8 = 0;
+        for (args[1..]) |item| {
+            if (!state.aliases.unset(item)) {
+                write(2, "izhyll: unalias: not found: ");
+                write(2, item);
+                write(2, "\n");
+                rc = 1;
+            }
+        }
+        return rc;
+    }
+    if (eql(u8, name, "trap")) {
+        if (args.len == 1) {
+            const text = try state.traps.formatList(a);
+            if (text.len > 0) write(1, text);
+            return 0;
+        }
+        if (args.len < 3) return error.UnexpectedArgument;
+        const action = args[1];
+        const clearing = eql(u8, action, "-");
+        for (args[2..]) |sig_spec| {
+            const kind = try profile.TrapTable.parseKind(sig_spec);
+            if (clearing) {
+                state.traps.clear(kind);
+            } else {
+                try state.traps.set(kind, action);
+            }
+        }
+        return 0;
+    }
     if (eql(u8, name, "echo")) {
         var idx: usize = 1;
         var trailing_newline = true;
@@ -612,13 +893,13 @@ fn builtin(a: Allocator, state: *State, args: []const [:0]const u8) !?u8 {
     }
     if (eql(u8, name, "help")) {
         write(1,
-            \\IZhyll  |  Linux  |  Landlock + Provenance Policy (Bloque C)
-            \\Builtins: cd [dir|-]  pwd  export K[=V]  unset K  set [-euo pipefail|--]  echo [-n]  test/[ ]
-            \\          jobs  fg  bg  wait  kill  true  false  return  break  continue  workspace  policy  history  help  exit
+            \\IZhyll 1.0  |  Linux  |  Landlock + Provenance Policy + Safe-Trash + Dataflow
+            \\Builtins: cd  pwd  export  unset  set [-euo pipefail|--]  echo  test/[ ]
+            \\          jobs  fg  bg  wait  kill  alias  unalias  trap  workspace  policy  history  help  exit
+            \\Recovery: trash <path...>  undo/restore [--force] [id|last]  trash-list  trash-purge [keep]
+            \\Dataflow: df from-csv | to-csv | to-table | where | select | sort-by | group-count | stats
             \\Control:  if/elif/else/fi  for/in/do/done  while/until  case/in/esac  { ...; }  ( ... )  f() { ...; }  !  &
-            \\Syntax:   |  &&  ||  ;  &  <  <<  <<-  <<<  >  >>  2>  2>>  2>&1  K=V  # comments
-            \\Expand:   $VAR  ${VAR:-def}  $((expr))  $(cmd)  $!  globs (*.zig, fail-closed, never on $VAR)  ~
-            \\Modes:    default=readonly  |  -w/--workspace DIR  |  -W/--workspace-dev DIR  |  --agent (JSONL v1)
+            \\Modes:    default=readonly | -w DIR | -W DIR | --safe-delete | --profile .izhyll.json | --agent
             \\
         );
         return 0;
@@ -746,6 +1027,9 @@ fn runPreparedSimplePipeline(a: Allocator, state: *State, commands: []const Prep
             return 0;
         }
         if (only.assignments.len == 0) {
+            if (state.safe_delete and eql(u8, baseName(only.args[0]), "rm")) {
+                return runSafeDeleteRm(a, state, only.args);
+            }
             if (state.functions.get(only.args[0])) |func_body| {
                 return try runFunction(a, state, func_body, only);
             }
@@ -1332,9 +1616,20 @@ fn evalList(a: Allocator, state: *State, list: script.List) anyerror!void {
         try evalAndOr(a, state, ao);
         if (state.shouldStop()) return;
         const negated_only = ao.rest.len == 0 and ao.first.negated;
-        if (state.options.errexit and !state.in_condition and !negated_only and state.status != 0) {
-            state.errexit_triggered = true;
-            return;
+        if (!state.in_condition and !negated_only and state.status != 0) {
+            if (!state.in_trap) {
+                if (state.traps.get(.err)) |err_cmd| {
+                    const saved_status = state.status;
+                    state.in_trap = true;
+                    evaluate(a, state, err_cmd) catch {};
+                    state.in_trap = false;
+                    state.status = saved_status;
+                }
+            }
+            if (state.options.errexit) {
+                state.errexit_triggered = true;
+                return;
+            }
         }
     }
 }

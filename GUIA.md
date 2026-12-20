@@ -94,7 +94,26 @@ python3 -I tests/fuzz_deletist.py --cases 200 --seed 20261219 --json
 - **Heredocs / here-strings / subshells / `set`**: `<<EOF`, `<<'EOF'`, `<<-EOF`, `<<<`, `( ... )` y `set -e`/`-u`/`-o pipefail`/`--`.
 - **Regresiones verificadas**: `CLAUDE-INCIDENT-20261217-001` (Opus 5.5) y `CLAUDE-INCIDENT-20261219-002` (Sonnet 5.5, 3 workers ZiGit), más el **Fuzzer Deletista** con 0 escapes.
 
-## Límites actuales (pendientes para Bloque D)
+## Recuperación acotada, Dataflow tipado, perfiles y cliente Python (Bloque D)
 
-- Faltan papelera/recuperación acotada (undo dentro del workspace) y pipelines de dataflow tipado.
+```bash
+# Papelera acotada y undo dentro del workspace (con --safe-delete incluso `rm` se puede deshacer)
+izhyll --workspace-dev . --safe-delete -c 'rm -rf "tmp-dir" && trash-list && undo'
+
+# Pipelines de dataflow nativos (`df`) sobre JSONL/CSV — funcionan en modo readonly Landlock
+izhyll -c 'cat audit.jsonl | df where decision == deny | df select seq reason cwd | df to-table'
+
+# Alias, traps y perfiles declarativos .izhyll.json (nunca debilitan un flag CLI más estricto)
+izhyll --profile .izhyll.json -c 'alias ll="ls -la"; trap "echo fin" EXIT; ll'
+
+# Cliente Python persistente cero-dependencias para enchufar agentes a `izhyll --agent`
+python3 -I ops/izhyll_client.py --self-test
+```
+
+- **Recuperación acotada (`src/trash.zig`)**: `trash`, `undo`/`restore [--force] [id|last]`, `trash-list`, `trash-purge [keep]` y `--safe-delete` guardando objetos en `.izhyll-trash/` con manifiesto JSONL + SHA-256 y cuotas acotadas (`256` entradas / `64 MiB`), sin seguir symlinks fuera del workspace.
+- **Dataflow tipado (`src/dataflow.zig`)**: `df from-csv`, `to-csv`, `to-table`, `where`, `select`, `sort-by`, `group-count`, `stats` en memoria y a velocidad nativa.
+- **Perfiles, alias y traps (`src/profile.zig`)**: `alias`/`unalias` con detección de ciclos, `trap` (`EXIT`, `ERR`, señales) y `--profile .izhyll.json` con endurecimiento monotónico.
+
+## Límites conocidos
+
 - Landlock no aísla red, IPC ni metadatos de archivos; usa solo programas de confianza y mantén `/bin/bash` como shell de login.

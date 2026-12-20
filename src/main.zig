@@ -69,4 +69,7 @@ test {
     _ = @import("agent.zig");
     _ = @import("jobs.zig");
     _ = @import("heredoc.zig");
+    _ = @import("trash.zig");
+    _ = @import("dataflow.zig");
+    _ = @import("profile.zig");
 }

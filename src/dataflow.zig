@@ -232,8 +232,10 @@ fn matchesWhere(allocator: std.mem.Allocator, item: ?Value, op: []const u8, want
     return error.UnsupportedOperator;
 }
 
-fn isNumber(value: Value) bool {
-    return value == .integer or value == .float or value == .number_string;
+fn parseFiniteNumber(text: []const u8) ?f64 {
+    const n = std.fmt.parseFloat(f64, text) catch return null;
+    if (std.math.isNan(n)) return null;
+    return n;
 }
 
 fn compareRows(allocator: std.mem.Allocator, a: Value, b: Value, key: []const u8) Error!std.math.Order {
@@ -245,12 +247,12 @@ fn compareRows(allocator: std.mem.Allocator, a: Value, b: Value, key: []const u8
         if (a_missing and b_missing) return .eq;
         return if (a_missing) .gt else .lt;
     }
-    if (isNumber(av.?) and isNumber(bv.?)) {
-        const an = std.fmt.parseFloat(f64, try scalarText(allocator, av.?)) catch 0;
-        const bn = std.fmt.parseFloat(f64, try scalarText(allocator, bv.?)) catch 0;
-        return std.math.order(an, bn);
+    const at = try scalarText(allocator, av.?);
+    const bt = try scalarText(allocator, bv.?);
+    if (parseFiniteNumber(at)) |an| {
+        if (parseFiniteNumber(bt)) |bn| return std.math.order(an, bn);
     }
-    return std.mem.order(u8, try scalarText(allocator, av.?), try scalarText(allocator, bv.?));
+    return std.mem.order(u8, at, bt);
 }
 
 fn sortRows(allocator: std.mem.Allocator, rows: []Row, key: []const u8, descending: bool) Error!void {
