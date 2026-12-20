@@ -72,4 +72,5 @@ test {
     _ = @import("trash.zig");
     _ = @import("dataflow.zig");
     _ = @import("profile.zig");
+    _ = @import("term/contracts.zig");
 }
