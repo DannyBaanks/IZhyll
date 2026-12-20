@@ -6,6 +6,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const term_contracts = @import("term/contracts.zig");
+const term_grid = @import("term/grid.zig");
 const term_keyboard = @import("term/keyboard.zig");
 const term_mux = @import("term/mux.zig");
 const term_pty = @import("term/pty.zig");
@@ -35,6 +36,30 @@ const CliOverrides = struct {
     smoke_frames: ?u32 = null,
 };
 
+const SelectionState = struct {
+    active: bool = false,
+    dragging: bool = false,
+    pane_id: u32 = 0,
+    anchor: term_grid.Point = .{ .abs_row = 0, .col = 0 },
+    focus: term_grid.Point = .{ .abs_row = 0, .col = 0 },
+
+    fn isPointSelected(self: SelectionState, pane_id: u32, abs_row: usize, col: u16) bool {
+        if (!self.active or self.pane_id != pane_id) return false;
+        const a_less = self.anchor.abs_row < self.focus.abs_row or
+            (self.anchor.abs_row == self.focus.abs_row and self.anchor.col <= self.focus.col);
+        const start = if (a_less) self.anchor else self.focus;
+        const end = if (a_less) self.focus else self.anchor;
+        if (abs_row < start.abs_row or abs_row > end.abs_row) return false;
+        if (abs_row == start.abs_row and col < start.col) return false;
+        if (abs_row == end.abs_row and col > end.col) return false;
+        return true;
+    }
+
+    fn hasRange(self: SelectionState) bool {
+        return self.active and (self.anchor.abs_row != self.focus.abs_row or self.anchor.col != self.focus.col);
+    }
+};
+
 const RuntimeUi = struct {
     tab_position: ui_chrome.TabPosition = .sidebar_left,
     sidebar_width_px: u16 = 220,
@@ -44,6 +69,7 @@ const RuntimeUi = struct {
     theme: ui_types.ThemeColors = .{},
     last_hud_pane_id: u32 = 0,
     last_config_poll_ms: i64 = 0,
+    selection: SelectionState = .{},
 };
 
 fn monotonicMs() i64 {
@@ -379,6 +405,69 @@ fn spawnCommandArgv(
     return allocator.dupe([]const u8, &.{shell_bin});
 }
 
+fn copyPaneSelectionToSystem(allocator: std.mem.Allocator, mgr: *term_session.SessionManager, sel: SelectionState) bool {
+    if (!sel.active) return false;
+    const pane = mgr.paneById(sel.pane_id) orelse return false;
+    const raw = pane.emu.grid.extractSelectionUtf8(allocator, sel.anchor, sel.focus) catch return false;
+    defer allocator.free(raw);
+    const trimmed = std.mem.trimEnd(u8, raw, " ");
+    if (trimmed.len == 0) return false;
+    window_mod.setClipboardText(allocator, trimmed) catch {};
+    window_mod.setPrimarySelectionText(allocator, trimmed) catch {};
+    return true;
+}
+
+const PaneCellHit = struct {
+    pane_id: u32,
+    row: u16,
+    col: u16,
+    abs_row: usize,
+};
+
+fn hitTestPaneCell(
+    allocator: std.mem.Allocator,
+    mgr: *term_session.SessionManager,
+    layout: *const ui_chrome.ChromeLayout,
+    metrics: ui_types.CellMetrics,
+    x_px: i32,
+    y_px: i32,
+) ?PaneCellHit {
+    const content = layout.content_rect;
+    if (!content.contains(x_px, y_px)) return null;
+    const cell_w: i32 = @max(1, @as(i32, metrics.width_px));
+    const cell_h: i32 = @max(1, @as(i32, metrics.height_px));
+    const viewport_cells = term_mux.Rect{
+        .x = 0,
+        .y = 0,
+        .w = @intCast(@max(2, @divTrunc(content.w, cell_w))),
+        .h = @intCast(@max(1, @divTrunc(content.h, cell_h))),
+    };
+    const layouts = mgr.mux.computeLayout(viewport_cells, 1, allocator) catch return null;
+    defer allocator.free(layouts);
+
+    for (layouts) |pane_layout| {
+        const px_rect = ui_types.RectPx{
+            .x = content.x + @as(i32, pane_layout.rect.x) * cell_w,
+            .y = content.y + @as(i32, pane_layout.rect.y) * cell_h,
+            .w = @as(i32, pane_layout.rect.w) * cell_w,
+            .h = @as(i32, pane_layout.rect.h) * cell_h,
+        };
+        if (!px_rect.contains(x_px, y_px)) continue;
+        const pane = mgr.paneById(pane_layout.pane_id) orelse continue;
+        const max_col: i32 = @max(0, @as(i32, pane.emu.grid.cols) - 1);
+        const max_row: i32 = @max(0, @as(i32, pane.emu.grid.rows) - 1);
+        const col: u16 = @intCast(std.math.clamp(@divTrunc(x_px - px_rect.x, cell_w), 0, max_col));
+        const row: u16 = @intCast(std.math.clamp(@divTrunc(y_px - px_rect.y, cell_h), 0, max_row));
+        return .{
+            .pane_id = pane.id,
+            .row = row,
+            .col = col,
+            .abs_row = pane.emu.grid.ring_len + row,
+        };
+    }
+    return null;
+}
+
 fn executePaletteAction(
     allocator: std.mem.Allocator,
     action: ui_palette.PaletteAction,
@@ -483,10 +572,13 @@ fn executePaletteAction(
             applyConfigToRuntime(ui, &watcher.config);
         },
         .copy_selection => {
-            if (mgr.paneById(mgr.mux.activePaneId())) |fpane| {
-                const vp = fpane.emu.dumpViewportUtf8(allocator) catch return;
-                defer allocator.free(vp);
-                window_mod.setClipboardText(allocator, vp) catch {};
+            if (!copyPaneSelectionToSystem(allocator, mgr, ui.selection)) {
+                if (mgr.paneById(mgr.mux.activePaneId())) |fpane| {
+                    const vp = fpane.emu.dumpViewportUtf8(allocator) catch return;
+                    defer allocator.free(vp);
+                    window_mod.setClipboardText(allocator, vp) catch {};
+                    window_mod.setPrimarySelectionText(allocator, vp) catch {};
+                }
             }
         },
         .paste_clipboard => {
@@ -574,6 +666,7 @@ fn buildFrameBatch(
 
         for (0..rows) |r| {
             const cy = px_rect.y + @as(i32, @intCast(r)) * cell_h;
+            const abs_row = grid.ring_len + r;
             for (0..cols) |c| {
                 const cell = grid.cellAt(@intCast(r), @intCast(c));
                 if (cell.style.flags.wide_trail) continue;
@@ -584,6 +677,10 @@ fn buildFrameBatch(
                     const tmp = fg;
                     fg = bg;
                     bg = tmp;
+                }
+                if (ui.selection.isPointSelected(pane.id, abs_row, @intCast(c))) {
+                    bg = ui.theme.selection_bg;
+                    fg = ui.theme.fg;
                 }
                 if (cell.style.flags.dim) fg = fg.withAlpha(165);
                 if (bg.r != ui.theme.bg.r or bg.g != ui.theme.bg.g or bg.b != ui.theme.bg.b) {
@@ -800,6 +897,7 @@ pub fn main(init: std.process.Init) !void {
                 if (window_mod.decodeOsc52Payload(allocator, b64) catch null) |decoded| {
                     defer allocator.free(decoded);
                     window_mod.setClipboardText(allocator, decoded) catch {};
+                    window_mod.setPrimarySelectionText(allocator, decoded) catch {};
                 }
                 pane.emu.allocator.free(b64);
                 pane.emu.last_clipboard_b64 = null;
@@ -940,7 +1038,57 @@ pub fn main(init: std.process.Init) !void {
                         ui.hud_width_px,
                         metrics,
                     );
-                    if (m.pressed and m.button == .left) {
+                    if (m.motion) {
+                        if (ui.selection.dragging) {
+                            if (hitTestPaneCell(allocator, &mgr, &cur_layout, metrics, m.x_px, m.y_px)) |hit| {
+                                if (hit.pane_id == ui.selection.pane_id) {
+                                    ui.selection.focus = .{ .abs_row = hit.abs_row, .col = hit.col };
+                                    needs_redraw = true;
+                                }
+                            }
+                        }
+                    } else if (!m.pressed and m.button == .left) {
+                        if (ui.selection.dragging) {
+                            ui.selection.dragging = false;
+                            if (ui.selection.hasRange()) {
+                                _ = copyPaneSelectionToSystem(allocator, &mgr, ui.selection);
+                            } else {
+                                ui.selection.active = false;
+                            }
+                            needs_redraw = true;
+                        } else if (hitTestPaneCell(allocator, &mgr, &cur_layout, metrics, m.x_px, m.y_px)) |hit| {
+                            if (mgr.paneById(hit.pane_id)) |hpane| {
+                                if (!m.mods.shift and hpane.emu.modes.mouse_tracking != .none) {
+                                    var seq_buf: [64]u8 = undefined;
+                                    const seq = term_keyboard.encodeMouse(.{
+                                        .button = .left,
+                                        .col = hit.col + 1,
+                                        .row = hit.row + 1,
+                                        .pressed = false,
+                                    }, hpane.emu.modes, &seq_buf) catch "";
+                                    if (seq.len > 0) mgr.sendInput(hpane.id, seq) catch {};
+                                }
+                            }
+                        }
+                    } else if (m.pressed and m.button == .middle) {
+                        const maybe_text = (window_mod.getPrimarySelectionText(allocator) catch null) orelse
+                            (window_mod.getClipboardText(allocator) catch null);
+                        if (maybe_text) |clip| {
+                            defer allocator.free(clip);
+                            if (mgr.paneById(mgr.mux.activePaneId())) |fpane| {
+                                const pasted = term_keyboard.encodePaste(allocator, clip, fpane.emu.modes) catch continue;
+                                defer allocator.free(pasted);
+                                mgr.sendInput(fpane.id, pasted) catch {};
+                            }
+                        }
+                        needs_redraw = true;
+                    } else if (m.pressed and m.button == .right) {
+                        if (ui.selection.hasRange()) {
+                            _ = copyPaneSelectionToSystem(allocator, &mgr, ui.selection);
+                            ui.selection.active = false;
+                            needs_redraw = true;
+                        }
+                    } else if (m.pressed and m.button == .left) {
                         if (palette_state.open) {
                             if (palette_state.hitTestRow(@intCast(win_w), @intCast(win_h), metrics, m.x_px, m.y_px)) |row_idx| {
                                 palette_state.selected = row_idx;
@@ -974,13 +1122,60 @@ pub fn main(init: std.process.Init) !void {
                         const ws_items = collectWorkspaceItems(allocator, &mgr) catch continue;
                         defer allocator.free(ws_items);
                         switch (ui_chrome.hitTest(&cur_layout, ws_items, metrics, m.x_px, m.y_px)) {
-                            .workspace => |ws_id| mgr.mux.switchWorkspace(ws_id) catch {},
+                            .workspace => |ws_id| {
+                                ui.selection.active = false;
+                                ui.selection.dragging = false;
+                                mgr.mux.switchWorkspace(ws_id) catch {};
+                            },
                             .new_workspace => executePaletteAction(allocator, .new_workspace, &mgr, &ui, &cfg_watcher, shell_bin, cli.security, init_cols, init_rows, @intCast(win_w), @intCast(win_h), metrics),
                             .open_palette => palette_state.toggle(allocator) catch {},
                             .toggle_hud => executePaletteAction(allocator, .toggle_agent_hud, &mgr, &ui, &cfg_watcher, shell_bin, cli.security, init_cols, init_rows, @intCast(win_w), @intCast(win_h), metrics),
                             .undo_trash => executePaletteAction(allocator, .undo_safe_trash, &mgr, &ui, &cfg_watcher, shell_bin, cli.security, init_cols, init_rows, @intCast(win_w), @intCast(win_h), metrics),
                             .cycle_layout => executePaletteAction(allocator, .cycle_sidebar, &mgr, &ui, &cfg_watcher, shell_bin, cli.security, init_cols, init_rows, @intCast(win_w), @intCast(win_h), metrics),
-                            .content, .none => {},
+                            .content => {
+                                if (hitTestPaneCell(allocator, &mgr, &cur_layout, metrics, m.x_px, m.y_px)) |hit| {
+                                    mgr.mux.focusPane(hit.pane_id) catch {};
+                                    if (mgr.paneById(hit.pane_id)) |hpane| {
+                                        if (m.mods.ctrl) {
+                                            const line = hpane.emu.grid.extractSelectionUtf8(
+                                                allocator,
+                                                .{ .abs_row = hit.abs_row, .col = 0 },
+                                                .{ .abs_row = hit.abs_row, .col = hpane.emu.grid.cols -| 1 },
+                                            ) catch null;
+                                            if (line) |line_bytes| {
+                                                defer allocator.free(line_bytes);
+                                                const col_idx = @min(@as(usize, hit.col), line_bytes.len -| 1);
+                                                if (window_mod.detectUrlAtColumn(line_bytes, col_idx)) |span| {
+                                                    window_mod.openUrlExternal(allocator, line_bytes[span.start..span.end]) catch {};
+                                                    needs_redraw = true;
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                        if (!m.mods.shift and hpane.emu.modes.mouse_tracking != .none) {
+                                            ui.selection.active = false;
+                                            ui.selection.dragging = false;
+                                            var seq_buf: [64]u8 = undefined;
+                                            const seq = term_keyboard.encodeMouse(.{
+                                                .button = .left,
+                                                .col = hit.col + 1,
+                                                .row = hit.row + 1,
+                                                .pressed = true,
+                                            }, hpane.emu.modes, &seq_buf) catch "";
+                                            if (seq.len > 0) mgr.sendInput(hpane.id, seq) catch {};
+                                        } else {
+                                            ui.selection = .{
+                                                .active = true,
+                                                .dragging = true,
+                                                .pane_id = hit.pane_id,
+                                                .anchor = .{ .abs_row = hit.abs_row, .col = hit.col },
+                                                .focus = .{ .abs_row = hit.abs_row, .col = hit.col },
+                                            };
+                                        }
+                                    }
+                                }
+                            },
+                            .none => {},
                         }
                         needs_redraw = true;
                     } else if (m.button == .wheel_up or m.button == .wheel_down) {
