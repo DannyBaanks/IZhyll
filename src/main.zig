@@ -137,4 +137,5 @@ test {
     _ = @import("term/mux.zig");
     _ = @import("term/agent_watcher.zig");
     _ = @import("term/session.zig");
+    _ = @import("ui/types.zig");
 }
