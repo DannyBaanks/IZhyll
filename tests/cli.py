@@ -75,11 +75,30 @@ class Diagnostics(unittest.TestCase):
             bad = subprocess.run([BINARY, "--verify-receipts", str(rpath)], capture_output=True, timeout=3)
             self.assertEqual(bad.returncode, 2)
 
+    def test_lex_bloque_c(self):
+        text = "sleep 1 & cat <<EOF <<-END <<<hi"
+        tokens = invoke("--lex", text)
+        self.assertEqual(
+            [t["kind"] for t in tokens],
+            [
+                "word",
+                "word",
+                "amp",
+                "word",
+                "redir_heredoc",
+                "word",
+                "redir_heredoc_strip",
+                "word",
+                "redir_herestring",
+                "word",
+            ],
+        )
+
     def test_rejections(self):
         for args in [
             ("--lex", 'echo "unterminated'),
-            ("--lex", "echo x <<EOF"),
-            ("--lex", "echo x &"),
+            ("--lex", "echo x <&2"),
+            ("--lex", "echo x &>out"),
             ("--preview-argv", ""),
             ("--preview-argv",),
             ("-c",),

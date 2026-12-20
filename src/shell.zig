@@ -5,11 +5,12 @@ const engine = @import("execute.zig");
 const contracts = @import("contracts.zig");
 const policy = @import("policy.zig");
 const sandbox = @import("sandbox.zig");
+const agent = @import("agent.zig");
 const eql = std.mem.eql;
 const max_input = 256 * 1024;
 
 const usage =
-    \\Usage: izhyll [OPTIONS] [-i | -c TEXT | SCRIPT]
+    \\Usage: izhyll [OPTIONS] [-i | -c TEXT | --agent | SCRIPT]
     \\       izhyll --lex TEXT | --preview-argv COMMAND [ARG ...] | --verify-receipts PATH
     \\
     \\Security modes (Linux Landlock ABI 3+ + Provenance Policy):
@@ -19,6 +20,7 @@ const usage =
     \\                             and unquoted/empty/outside-scope deletions are still denied.
     \\  --allow-write DIR          Add an extra writable root (repeatable).
     \\  --receipts PATH            Append SHA-256 hash-chained JSONL execution receipts (O_CLOEXEC).
+    \\  --agent                    Run structured JSONL v1 agent protocol over stdin/stdout inside Landlock.
     \\
     \\A terminal starts an interactive session. Piped input is read as a script.
     \\Type `help` or `workspace` inside IZhyll for the supported subset and active policy.
@@ -77,10 +79,14 @@ fn interactive(state: *engine.State) u8 {
     c.rl_event_hook = pollInterrupt;
     c.using_history();
     c.stifle_history(500);
+    state.interactive = true;
     host.write(2, "IZhyll  |  Landlock:");
     host.write(2, @tagName(state.scope.mode));
     host.write(2, "  |  help · workspace · exit\n");
     while (!state.exiting) {
+        var poll_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        engine.pollAndPrintJobs(poll_arena.allocator(), state);
+        poll_arena.deinit();
         var buf: [8192]u8 = undefined;
         interrupted = 0;
         const raw = c.readline(prompt(&buf, state.status).ptr);
@@ -148,6 +154,7 @@ fn session(a: std.mem.Allocator, args: []const [:0]const u8) !u8 {
     var raw_roots: std.ArrayList([]const u8) = .empty;
     var receipt_path: ?[:0]const u8 = null;
     var force = false;
+    var agent_mode = false;
     var command_text: ?[:0]const u8 = null;
     var script_path: ?[:0]const u8 = null;
     var positional: std.ArrayList([]const u8) = .empty;
@@ -160,8 +167,12 @@ fn session(a: std.mem.Allocator, args: []const [:0]const u8) !u8 {
             return 0;
         }
         if (eql(u8, arg, "--version")) {
-            host.write(1, "IZhyll 0.3.0-dev (Linux, Landlock, Provenance Policy, Bloque B)\n");
+            host.write(1, "IZhyll 0.4.0-dev (Linux, Landlock, Provenance Policy, Bloque C)\n");
             return 0;
+        }
+        if (eql(u8, arg, "--agent")) {
+            agent_mode = true;
+            continue;
         }
         if (eql(u8, arg, "--readonly")) {
             mode = .readonly;
@@ -243,7 +254,8 @@ fn session(a: std.mem.Allocator, args: []const [:0]const u8) !u8 {
         break;
     }
 
-    if (force and (command_text != null or script_path != null)) return error.BadArguments;
+    if (force and (command_text != null or script_path != null or agent_mode)) return error.BadArguments;
+    if (agent_mode and (command_text != null or script_path != null)) return error.BadArguments;
     const tty = c.isatty(0) == 1;
     if (force and !tty) return error.TerminalRequired;
 
@@ -285,6 +297,19 @@ fn session(a: std.mem.Allocator, args: []const [:0]const u8) !u8 {
         .allow_dev_null = true,
     });
     try engine.syncPwd();
+
+    if (agent_mode) {
+        var agent_cfg = agent.Config{
+            .scope = state.scope,
+            .cwd = host.env("PWD") orelse "/",
+            .shell_runner = engine.runCommandForAgent,
+            .shell_ctx = @ptrCast(&state),
+            .receipts = &state.receipts,
+            .receipt_fd = if (state.receipt_fd) |fd| @intCast(fd) else null,
+        };
+        try agent.serveFd(a, &agent_cfg, 0, 1);
+        return 0;
+    }
 
     if (command_text) |text| {
         if (text.len > max_input) return error.InputTooLong;

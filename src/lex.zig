@@ -24,6 +24,8 @@ pub const Kind = enum {
     pipe_pipe,
     /// `&&`
     and_and,
+    /// `&` (background job terminator)
+    amp,
     /// `;`
     semicolon,
     /// `;;`
@@ -36,6 +38,12 @@ pub const Kind = enum {
     newline,
     /// `<`
     redir_in,
+    /// `<<`
+    redir_heredoc,
+    /// `<<-`
+    redir_heredoc_strip,
+    /// `<<<`
+    redir_herestring,
     /// `>`
     redir_out,
     /// `>>`
@@ -87,7 +95,9 @@ pub const Lexer = struct {
                     self.pos += 2;
                     return Token{ .kind = .and_and, .start = start, .end = self.pos };
                 }
-                return Error.UnsupportedOperator;
+                if (self.peek(1) == '>') return Error.UnsupportedOperator;
+                self.pos += 1;
+                return Token{ .kind = .amp, .start = start, .end = self.pos };
             },
             '\n' => {
                 self.pos += 1;
@@ -110,8 +120,20 @@ pub const Lexer = struct {
                 return Token{ .kind = .rparen, .start = start, .end = self.pos };
             },
             '<' => {
-                if (self.peek(1) == '<' or self.peek(1) == '&' or self.peek(1) == '>') {
+                if (self.peek(1) == '&' or self.peek(1) == '>') {
                     return Error.UnsupportedOperator;
+                }
+                if (self.peek(1) == '<') {
+                    if (self.peek(2) == '<') {
+                        self.pos += 3;
+                        return Token{ .kind = .redir_herestring, .start = start, .end = self.pos };
+                    }
+                    if (self.peek(2) == '-') {
+                        self.pos += 3;
+                        return Token{ .kind = .redir_heredoc_strip, .start = start, .end = self.pos };
+                    }
+                    self.pos += 2;
+                    return Token{ .kind = .redir_heredoc, .start = start, .end = self.pos };
                 }
                 self.pos += 1;
                 return Token{ .kind = .redir_in, .start = start, .end = self.pos };
@@ -420,15 +442,35 @@ test "redirections: <, >, >>, 2>, 2>>, 2>&1 and quoted redirects" {
 }
 
 test "negatives: unsupported operators, NUL, dangling escape, unclosed quotes" {
-    try expectError("a & b", Error.UnsupportedOperator);
-    try expectError("&", Error.UnsupportedOperator);
-    try expectError("a <<EOF", Error.UnsupportedOperator);
+    try expectError("a <&2", Error.UnsupportedOperator);
+    try expectError("a <>f", Error.UnsupportedOperator);
+    try expectError("a &>f", Error.UnsupportedOperator);
     try expectError("a 2>&2", Error.UnsupportedOperator);
     try expectError("a >&1", Error.UnsupportedOperator);
     try expectError("a\x00b", Error.EmbeddedNul);
     try expectError("a\\", Error.DanglingEscape);
     try expectError("'a", Error.UnclosedQuote);
     try expectError("\"a", Error.UnclosedQuote);
+}
+
+test "bloque c tokens: &, <<, <<-, <<<" {
+    var buf: [16]Token = undefined;
+    const input = "sleep 1 & cat <<EOF <<-END <<<hi";
+    const toks = try lexAll(input, &buf);
+    const kinds = [_]Kind{
+        .word,
+        .word,
+        .amp,
+        .word,
+        .redir_heredoc,
+        .word,
+        .redir_heredoc_strip,
+        .word,
+        .redir_herestring,
+        .word,
+    };
+    try testing.expectEqual(kinds.len, toks.len);
+    for (kinds, toks) |k, t| try testing.expectEqual(k, t.kind);
 }
 
 test "empty input yields no tokens" {

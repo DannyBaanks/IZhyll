@@ -41,6 +41,12 @@ pub const SecurityMode = enum {
 pub const RedirectKind = enum {
     /// `< path` (stdin read)
     in,
+    /// `<<DELIM` (in-memory heredoc stdin read)
+    heredoc,
+    /// `<<-DELIM` (tab-stripped in-memory heredoc stdin read)
+    heredoc_strip,
+    /// `<<< word` (in-memory here-string stdin read)
+    herestring,
     /// `> path` (stdout write/create/truncate)
     out_trunc,
     /// `>> path` (stdout write/create/append)

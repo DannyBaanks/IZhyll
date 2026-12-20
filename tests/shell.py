@@ -62,7 +62,7 @@ class Execution(unittest.TestCase):
         self.assertEqual(invoke("-c", "export H=''; printf '<%s>\\n' $H").stdout, b"<>\n")
 
     def test_preflight(self):
-        for bad in ["|", "||", "&&", ">", "&", "'broken", "$(unclosed", "$((1 +", "`pwd`", "if true; then", "a; ;b"]:
+        for bad in ["|", "||", "&&", ">", "<&2", "'broken", "$(unclosed", "$((1 +", "`pwd`", "if true; then", "a; ;b"]:
             with self.subTest(bad=bad):
                 self.assertEqual(invoke("-c", "echo bad; echo " + bad, code=2).stdout, b"")
         self.assertEqual(invoke(data=b"echo bad\n\x00", code=2).stdout, b"")
@@ -503,6 +503,151 @@ class BloqueB(unittest.TestCase):
             )
             res = invoke("--workspace", str(ws), "-c", cmd, cwd=ws)
             self.assertEqual(res.stdout.decode().splitlines(), ["UNO", "DOS", "three"])
+
+
+class BloqueC(unittest.TestCase):
+    def test_agent_jsonl_mode_landlock_and_receipts(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            sibling = base / "ISyCo"
+            ws = base / "ISyCo Git" / "ZiGit-agent"
+            sibling.mkdir(parents=True)
+            ws.mkdir(parents=True)
+            precious = sibling / "precious.txt"
+            precious.write_text("vault")
+            receipts = base / "agent-receipts.jsonl"
+
+            reqs = [
+                {"v": 1, "id": "r1", "action": "ping"},
+                {"v": 1, "id": "r2", "action": "workspace"},
+                {"v": 1, "id": "r3", "action": "preview", "argv": ["rm", "-rf", str(sibling)]},
+                {"v": 1, "id": "r4", "action": "exec_argv", "argv": ["/usr/bin/printf", "<%s>\\n", "ISyCo Git"]},
+                {"v": 1, "id": "r5", "action": "exec_argv", "argv": ["rm", "-rf", str(sibling)]},
+                {
+                    "v": 1,
+                    "id": "r6",
+                    "action": "exec_argv",
+                    "argv": [
+                        "python3", "-I", "-B", "-c",
+                        f"import os,errno\ntry: os.unlink({str(precious)!r})\nexcept PermissionError as e: print('EACCES' if e.errno==errno.EACCES else e)",
+                    ],
+                },
+                {
+                    "v": 1,
+                    "id": "r7",
+                    "action": "exec_shell",
+                    "command": "X=6; Y=7; echo $((X * Y)); rm -rf $PWD",
+                },
+                {"v": 1, "id": "r8", "action": "exec_argv", "argv": ["/bin/sleep", "10"], "timeout_ms": 120},
+            ]
+            payload = ("\n".join(json.dumps(r) for r in reqs) + "\n").encode()
+            proc = invoke(
+                "--workspace-dev", str(ws),
+                "--receipts", str(receipts),
+                "--agent",
+                data=payload,
+                cwd=ws,
+            )
+            lines = [json.loads(ln) for ln in proc.stdout.decode().splitlines()]
+            self.assertEqual(len(lines), len(reqs))
+            by_id = {r["id"]: r for r in lines}
+
+            self.assertTrue(by_id["r1"]["ok"])
+            self.assertEqual(by_id["r1"]["stdout"], "pong")
+            self.assertIn("workspace_dev", by_id["r2"]["stdout"])
+            self.assertEqual(by_id["r3"]["decision"], "deny")
+            self.assertEqual(by_id["r3"]["reason"], "target_outside_scope")
+            self.assertEqual(by_id["r4"]["stdout"], "<ISyCo Git>\n")
+            self.assertEqual(len(by_id["r4"]["receipt_hash"]), 64)
+            self.assertEqual(by_id["r5"]["decision"], "deny")
+            self.assertEqual(by_id["r5"]["exit_code"], 126)
+            self.assertEqual(by_id["r6"]["stdout"].strip(), "EACCES")
+            self.assertTrue(precious.exists())
+            self.assertIn("42", by_id["r7"]["stdout"])
+            self.assertEqual(by_id["r7"]["exit_code"], 126)
+            self.assertTrue(by_id["r8"]["timed_out"])
+            self.assertEqual(by_id["r8"]["exit_code"], 124)
+
+            # Verify full SHA-256 receipt chain offline.
+            verify = invoke("--verify-receipts", str(receipts))
+            report = json.loads(verify.stdout)
+            self.assertEqual(report["count"], 5)
+
+    def test_heredocs_and_herestrings_work_in_readonly_landlock(self):
+        script_src = (
+            "WHO='ISyCo Git'\n"
+            "cat <<EOF\n"
+            "hi $WHO $((2 + 3))\n"
+            "EOF\n"
+            "cat <<'LITERAL'\n"
+            "raw $WHO $((1/0))\n"
+            "LITERAL\n"
+            "cat <<-TABBED\n"
+            "\t\tindented\n"
+            "\t  kept-spaces\n"
+            "\tTABBED\n"
+            "cat <<< \"here:$WHO\"\n"
+        )
+        # Default mode is ZERO-WRITE readonly Landlock — heredocs must still work via memfd/pipe!
+        res = invoke("-c", script_src)
+        self.assertEqual(
+            res.stdout.decode().splitlines(),
+            [
+                "hi ISyCo Git 5",
+                "raw $WHO $((1/0))",
+                "indented",
+                "  kept-spaces",
+                "here:ISyCo Git",
+            ],
+        )
+
+    def test_subshells_and_set_options(self):
+        # Subshell isolates cd and variables from parent shell.
+        cmd = "X=outer; ( cd src; X=inner; echo $X; pwd ); echo $X; pwd"
+        out = invoke("-c", cmd).stdout.decode().splitlines()
+        self.assertEqual(out, ["inner", str(ROOT / "src"), "outer", str(ROOT)])
+
+        # set -e stops on non-zero, but NOT inside conditions or ||.
+        cmd_e = "set -e; if false; then echo no; fi; false || echo ok1; echo ok2; false; echo never"
+        res_e = invoke("-c", cmd_e, code=1)
+        self.assertEqual(res_e.stdout.decode().splitlines(), ["ok1", "ok2"])
+
+        # set -o pipefail catches left-stage failure in a pipeline.
+        invoke("-c", "false | true", code=0)
+        invoke("-c", "set -o pipefail; false | true", code=1)
+
+        # set +u allows unset var expansion to "", while policy STILL blocks rm -rf "$UNSET/foo"!
+        res_u = invoke("-c", 'set +u; printf "<%s>\\n" "$NO_SUCH_VAR"')
+        self.assertEqual(res_u.stdout, b"<>\n")
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            res_rm = invoke(
+                "--workspace-dev", str(ws),
+                "-c", 'set +u; rm -rf "$NO_SUCH_VAR/foo"',
+                code=126,
+                cwd=ws,
+            )
+            self.assertIn(b"empty_parameter_in_destructive", res_rm.stderr)
+
+        # set -- updates positional arguments.
+        res_pos = invoke("-c", 'set -- uno "ISyCo Git"; printf "<%s>\\n" $# "$1" "$2"')
+        self.assertEqual(res_pos.stdout.decode().splitlines(), ["<2>", "<uno>", "<ISyCo Git>"])
+
+    def test_job_control_background_wait_and_kill(self):
+        cmd = (
+            "( sleep 0.05; echo bg-done ) &\n"
+            "PID=$!\n"
+            "test -n \"$PID\"\n"
+            "wait %1\n"
+            "echo after:$?\n"
+            "sleep 30 &\n"
+            "jobs | grep -q Running\n"
+            "kill -TERM %1\n"
+            "wait %1\n"
+            "echo killed:$?\n"
+        )
+        res = invoke("-c", cmd)
+        self.assertEqual(res.stdout.decode().splitlines(), ["bg-done", "after:0", "killed:143"])
 
 
 class Terminal(unittest.TestCase):

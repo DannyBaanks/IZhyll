@@ -25,6 +25,7 @@ pub const Error = lex.Error || error{
     ExpectedIn,
     ExpectedEsac,
     ExpectedBraceClose,
+    ExpectedRparen,
     ExpectedFuncBody,
     ExpectedPattern,
     InvalidForName,
@@ -67,6 +68,7 @@ pub const CaseStmt = struct {
     redirects: []const Redirect,
 };
 pub const BraceGroup = struct { body: List, redirects: []const Redirect };
+pub const SubshellGroup = struct { body: List, redirects: []const Redirect };
 pub const FuncDef = struct { name: []const u8, body: *const Node };
 pub const Node = union(enum) {
     simple: SimpleCommand,
@@ -75,6 +77,7 @@ pub const Node = union(enum) {
     for_stmt: ForStmt,
     case_stmt: CaseStmt,
     brace_group: BraceGroup,
+    subshell: SubshellGroup,
     func_def: FuncDef,
 };
 pub const Pipeline = struct {
@@ -83,12 +86,19 @@ pub const Pipeline = struct {
 };
 pub const CondOp = enum { and_if, or_if };
 pub const CondPipeline = struct { op: CondOp, pipeline: Pipeline };
-pub const AndOr = struct { first: Pipeline, rest: []const CondPipeline };
+pub const AndOr = struct {
+    first: Pipeline,
+    rest: []const CondPipeline,
+    background: bool = false,
+};
 pub const List = []const AndOr;
 
 fn tokenToRedirectKind(kind: lex.Kind) ?contracts.RedirectKind {
     return switch (kind) {
         .redir_in => .in,
+        .redir_heredoc => .heredoc,
+        .redir_heredoc_strip => .heredoc_strip,
+        .redir_herestring => .herestring,
         .redir_out => .out_trunc,
         .redir_append => .out_append,
         .redir_err => .err_trunc,
@@ -230,17 +240,27 @@ const Parser = struct {
                     _ = try self.next();
                     pending_semi = true;
                 },
+                .amp => {
+                    if (items.items.len == 0 or pending_semi) return error.ExpectedCommand;
+                    _ = try self.next();
+                    items.items[items.items.len - 1].background = true;
+                    pending_semi = true;
+                },
                 .newline => {
                     _ = try self.next();
                     pending_semi = false;
                 },
-                .double_semicolon => break,
+                .double_semicolon, .rparen => break,
+                .lparen => {
+                    try items.append(self.a, try self.andOr());
+                    pending_semi = false;
+                },
                 .word => {
                     if (isCloserWord(self.textOf(t))) break;
                     try items.append(self.a, try self.andOr());
                     pending_semi = false;
                 },
-                .redir_in, .redir_out, .redir_append, .redir_err, .redir_err_append, .redir_err_to_out => {
+                .redir_in, .redir_heredoc, .redir_heredoc_strip, .redir_herestring, .redir_out, .redir_append, .redir_err, .redir_err_append, .redir_err_to_out => {
                     try items.append(self.a, try self.andOr());
                     pending_semi = false;
                 },
@@ -262,6 +282,12 @@ const Parser = struct {
                     _ = try self.next();
                     pending_semi = true;
                 },
+                .amp => {
+                    if (items.items.len == 0 or pending_semi) return error.ExpectedCommand;
+                    _ = try self.next();
+                    items.items[items.items.len - 1].background = true;
+                    pending_semi = true;
+                },
                 .newline => {
                     _ = try self.next();
                     try self.skipNewlines();
@@ -280,7 +306,7 @@ const Parser = struct {
                     try items.append(self.a, try self.andOr());
                     pending_semi = false;
                 },
-                .redir_in, .redir_out, .redir_append, .redir_err, .redir_err_append, .redir_err_to_out => {
+                .redir_in, .redir_heredoc, .redir_heredoc_strip, .redir_herestring, .redir_out, .redir_append, .redir_err, .redir_err_append, .redir_err_to_out => {
                     try items.append(self.a, try self.andOr());
                     pending_semi = false;
                 },
@@ -330,6 +356,10 @@ const Parser = struct {
     fn node(self: *Parser) Error!Node {
         const t = (try self.peek()) orelse return error.ExpectedCommand;
         if (tokenToRedirectKind(t.kind) != null) return self.simple(null);
+        if (t.kind == .lparen) {
+            _ = try self.next();
+            return self.subshellGroup();
+        }
         if (t.kind != .word) return error.UnexpectedToken;
         const w = self.textOf(t);
         if (isCloserWord(w)) return error.UnexpectedToken;
@@ -583,6 +613,20 @@ const Parser = struct {
         const body = try self.list();
         try self.expectKw("}", error.ExpectedBraceClose);
         return .{ .brace_group = .{
+            .body = body,
+            .redirects = try self.trailingRedirects(),
+        } };
+    }
+
+    fn subshellGroup(self: *Parser) Error!Node {
+        try self.enterNesting();
+        defer self.depth -= 1;
+        const body = try self.list();
+        if (body.len == 0) return error.ExpectedCommand;
+        const rt = (try self.peek()) orelse return error.ExpectedRparen;
+        if (rt.kind != .rparen) return error.ExpectedRparen;
+        _ = try self.next();
+        return .{ .subshell = .{
             .body = body,
             .redirects = try self.trailingRedirects(),
         } };

@@ -13,6 +13,8 @@ const vars = @import("vars.zig");
 const glob = @import("glob.zig");
 const test_expr = @import("test_expr.zig");
 const receipt = @import("receipt.zig");
+const heredoc = @import("heredoc.zig");
+const jobs = @import("jobs.zig");
 const Allocator = std.mem.Allocator;
 const eql = std.mem.eql;
 
@@ -22,14 +24,22 @@ pub const State = struct {
     status: u8 = 0,
     exiting: bool = false,
     returning: bool = false,
+    errexit_triggered: bool = false,
+    in_condition: bool = false,
+    interactive: bool = false,
     break_levels: u32 = 0,
     continue_levels: u32 = 0,
     loop_depth: u32 = 0,
     call_depth: u32 = 0,
+    options: heredoc.Options = .{},
+    last_bg_pid: ?i32 = null,
     scope: policy.WorkspaceScope = .{},
     store: vars.Store,
     func_arena: std.heap.ArenaAllocator,
+    positional_arena: std.heap.ArenaAllocator,
     functions: std.StringHashMapUnmanaged(*const script.Node) = .empty,
+    jobs_table: jobs.Table,
+    heredocs: []const heredoc.Heredoc = &.{},
     receipts: receipt.Chain = .{},
     receipt_fd: ?c_int = null,
     script_name: []const u8 = "izhyll",
@@ -39,18 +49,22 @@ pub const State = struct {
         return .{
             .store = vars.Store.init(allocator),
             .func_arena = std.heap.ArenaAllocator.init(allocator),
+            .positional_arena = std.heap.ArenaAllocator.init(allocator),
+            .jobs_table = jobs.Table.init(allocator),
         };
     }
 
     pub fn deinit(self: *State) void {
         if (self.receipt_fd) |fd| _ = c.close(fd);
+        self.jobs_table.deinit();
         self.functions.deinit(self.store.allocator);
+        self.positional_arena.deinit();
         self.func_arena.deinit();
         self.store.deinit();
     }
 
     pub fn shouldStop(self: *const State) bool {
-        return self.exiting or self.returning or self.break_levels > 0 or self.continue_levels > 0 or self.status == 130;
+        return self.exiting or self.returning or self.errexit_triggered or self.break_levels > 0 or self.continue_levels > 0 or self.status == 130;
     }
 };
 
@@ -62,6 +76,7 @@ const ExpandedAssignment = struct {
 const ExpandedRedirect = struct {
     kind: contracts.RedirectKind,
     target: ?[:0]const u8,
+    inline_content: ?[]const u8 = null,
     provenance: contracts.FieldProvenance,
 };
 
@@ -118,11 +133,21 @@ fn printPolicyDenial(kind_label: []const u8, verdict: contracts.PolicyVerdict, d
     write(2, "\n");
 }
 
+fn detachChildReceipts(state: *State) void {
+    if (state.receipt_fd) |fd| {
+        _ = c.close(fd);
+        state.receipt_fd = null;
+    }
+}
+
 fn cmdSubRunner(raw_ctx: *anyopaque, command: []const u8) u8 {
     const state: *State = @ptrCast(@alignCast(raw_ctx));
-    // Child process inherits Landlock and workspace policy automatically.
+    // Child process inherits Landlock and workspace policy automatically;
+    // detach receipt_fd so forked children never fork the parent's seq chain.
+    detachChildReceipts(state);
     state.exiting = false;
     state.returning = false;
+    state.errexit_triggered = false;
     state.break_levels = 0;
     state.continue_levels = 0;
     state.loop_depth = 0;
@@ -140,12 +165,24 @@ fn cmdSubRunner(raw_ctx: *anyopaque, command: []const u8) u8 {
     return state.status;
 }
 
+pub fn runCommandForAgent(raw_ctx: *anyopaque, command: []const u8) u8 {
+    return cmdSubRunner(raw_ctx, command);
+}
+
+pub fn pollAndPrintJobs(a: Allocator, state: *State) void {
+    state.jobs_table.poll();
+    const notes = state.jobs_table.formatNotifications(a) catch return;
+    if (notes.len > 0) write(2, notes);
+}
+
 fn makeLookupCtx(state: *State) vars.LookupContext {
     return .{
         .store = &state.store,
         .env_fallback = host.envSlice,
         .last_status = state.status,
         .pid = host.getPid(),
+        .last_bg_pid = state.last_bg_pid,
+        .nounset = state.options.nounset,
         .positional = state.positional,
         .script_name = state.script_name,
         .cmd_sub_ctx = @ptrCast(state),
@@ -153,16 +190,41 @@ fn makeLookupCtx(state: *State) vars.LookupContext {
     };
 }
 
+fn parseHeredocMarkerIndex(marker: []const u8) ?usize {
+    if (!std.mem.startsWith(u8, marker, heredoc.marker_prefix)) return null;
+    if (!std.mem.endsWith(u8, marker, heredoc.marker_suffix)) return null;
+    const inner = marker[heredoc.marker_prefix.len .. marker.len - heredoc.marker_suffix.len];
+    return std.fmt.parseInt(usize, inner, 10) catch null;
+}
+
 fn expandRedirects(a: Allocator, state: *State, raw_redirs: []const script.Redirect, cwd: []const u8, args: []const [:0]const u8) anyerror![]const ExpandedRedirect {
     const ctx = makeLookupCtx(state);
     const redirs = try a.alloc(ExpandedRedirect, raw_redirs.len);
     for (raw_redirs, 0..) |r, i| {
-        if (r.target_word) |tw| {
-            const exp = try vars.expandWord(a, tw, ctx);
-            if (exp.bytes.len == 0) return error.InvalidRedirectTarget;
-            redirs[i] = .{ .kind = r.kind, .target = exp.bytes, .provenance = exp.provenance };
-        } else {
-            redirs[i] = .{ .kind = r.kind, .target = null, .provenance = .{} };
+        switch (r.kind) {
+            .heredoc, .heredoc_strip => {
+                const tw = r.target_word orelse return error.InvalidRedirectTarget;
+                const idx = parseHeredocMarkerIndex(tw) orelse return error.InvalidRedirectTarget;
+                if (idx >= state.heredocs.len) return error.InvalidRedirectTarget;
+                const doc = state.heredocs[idx];
+                const body = if (doc.quoted) doc.body else try vars.expandHeredocBody(a, doc.body, ctx);
+                redirs[i] = .{ .kind = r.kind, .target = null, .inline_content = body, .provenance = .{} };
+            },
+            .herestring => {
+                const tw = r.target_word orelse return error.InvalidRedirectTarget;
+                const exp = try vars.expandWord(a, tw, ctx);
+                const with_nl = try std.fmt.allocPrint(a, "{s}\n", .{exp.bytes});
+                redirs[i] = .{ .kind = r.kind, .target = null, .inline_content = with_nl, .provenance = exp.provenance };
+            },
+            else => {
+                if (r.target_word) |tw| {
+                    const exp = try vars.expandWord(a, tw, ctx);
+                    if (exp.bytes.len == 0) return error.InvalidRedirectTarget;
+                    redirs[i] = .{ .kind = r.kind, .target = exp.bytes, .provenance = exp.provenance };
+                } else {
+                    redirs[i] = .{ .kind = r.kind, .target = null, .provenance = .{} };
+                }
+            },
         }
     }
     for (redirs) |r| {
@@ -258,6 +320,12 @@ fn applyRedirects(redirects: []const ExpandedRedirect) !void {
             if (c.dup2(1, 2) < 0) return error.RedirectFailed;
             continue;
         }
+        if (r.inline_content) |content| {
+            const fd = try heredoc.createReadableFd(content);
+            defer _ = c.close(fd);
+            if (c.dup2(fd, 0) < 0) return error.RedirectFailed;
+            continue;
+        }
         const target = r.target orelse return error.InvalidRedirectTarget;
         const fd = try host.openRedirect(target.ptr, r.kind);
         defer _ = c.close(fd);
@@ -265,7 +333,7 @@ fn applyRedirects(redirects: []const ExpandedRedirect) !void {
             .in => 0,
             .out_trunc, .out_append => 1,
             .err_trunc, .err_append => 2,
-            .err_to_out => unreachable,
+            .err_to_out, .heredoc, .heredoc_strip, .herestring => unreachable,
         };
         if (c.dup2(fd, dest) < 0) return error.RedirectFailed;
     }
@@ -308,6 +376,7 @@ fn isBuiltinName(name: []const u8) bool {
     const names = [_][]const u8{
         "true", "false",     "exit",   "return",  "break",  "continue",
         "test", "[",         "cd",     "pwd",     "export", "unset",
+        "set",  "jobs",      "fg",     "bg",      "wait",   "kill",
         "echo", "workspace", "policy", "history", "help",
     };
     for (names) |b| if (eql(u8, name, b)) return true;
@@ -415,6 +484,101 @@ fn builtin(a: Allocator, state: *State, args: []const [:0]const u8) !?u8 {
         }
         return 0;
     }
+    if (eql(u8, name, "set")) {
+        const raw_args = try a.alloc([]const u8, args.len - 1);
+        for (args[1..], 0..) |arg, idx| raw_args[idx] = arg;
+        const res = try heredoc.parseSetArgs(state.options, raw_args);
+        state.options = res.options;
+        if (res.print_options) {
+            const text = try heredoc.formatOptions(a, state.options);
+            write(1, text);
+        }
+        if (res.new_positional) |np| {
+            const pa = state.positional_arena.allocator();
+            const copy = try pa.alloc([]const u8, np.len);
+            for (np, 0..) |item, idx| copy[idx] = try pa.dupe(u8, item);
+            state.positional = copy;
+        }
+        return 0;
+    }
+    if (eql(u8, name, "jobs")) {
+        if (args.len != 1) return error.UnexpectedArgument;
+        state.jobs_table.poll();
+        const text = try state.jobs_table.formatList(a, true);
+        if (text.len > 0) write(1, text);
+        return 0;
+    }
+    if (eql(u8, name, "fg") or eql(u8, name, "bg")) {
+        if (args.len > 2) return error.UnexpectedArgument;
+        const is_fg = eql(u8, name, "fg");
+        const spec: jobs.JobSpec = if (args.len == 2) try jobs.parseJobSpec(args[1]) else .current;
+        state.jobs_table.poll();
+        const job = state.jobs_table.findBySpec(spec) orelse {
+            write(2, "izhyll: no such job\n");
+            return 1;
+        };
+        const tty_fd: ?i32 = if (state.interactive and c.isatty(0) == 1) 0 else null;
+        const outcome = state.jobs_table.continueJob(job.id, is_fg, tty_fd) catch |err| {
+            write(2, "izhyll: ");
+            write(2, @errorName(err));
+            write(2, "\n");
+            return 1;
+        };
+        return switch (outcome) {
+            .exited => |code| code,
+            .stopped => |sig| 128 + sig,
+        };
+    }
+    if (eql(u8, name, "wait")) {
+        state.jobs_table.poll();
+        if (args.len == 1) return state.jobs_table.waitAll();
+        var last_code: u8 = 0;
+        for (args[1..]) |arg| {
+            const spec = jobs.parseJobSpec(arg) catch {
+                write(2, "izhyll: wait: invalid job spec\n");
+                return 2;
+            };
+            if (state.jobs_table.findBySpec(spec)) |job| {
+                const outcome = state.jobs_table.waitJob(job.id) catch {
+                    last_code = 127;
+                    continue;
+                };
+                last_code = switch (outcome) {
+                    .exited => |code| code,
+                    .stopped => |sig| 128 + sig,
+                };
+                if (state.jobs_table.findById(job.id)) |j| {
+                    if (j.status == .done or j.status == .terminated) j.notified = true;
+                }
+                state.jobs_table.reapCompleted();
+            } else {
+                last_code = 127;
+            }
+        }
+        return last_code;
+    }
+    if (eql(u8, name, "kill")) {
+        if (args.len < 2) return error.UnexpectedArgument;
+        var sig: u8 = 15; // SIGTERM
+        var idx: usize = 1;
+        if (args[1].len > 1 and args[1][0] == '-') {
+            sig = try jobs.parseSignal(args[1]);
+            idx = 2;
+        }
+        if (idx >= args.len) return error.UnexpectedArgument;
+        state.jobs_table.poll();
+        var rc: u8 = 0;
+        for (args[idx..]) |target_arg| {
+            const spec = try jobs.parseJobSpec(target_arg);
+            state.jobs_table.sendSignal(sig, spec) catch |err| {
+                write(2, "izhyll: kill: ");
+                write(2, @errorName(err));
+                write(2, "\n");
+                rc = 1;
+            };
+        }
+        return rc;
+    }
     if (eql(u8, name, "echo")) {
         var idx: usize = 1;
         var trailing_newline = true;
@@ -448,13 +612,13 @@ fn builtin(a: Allocator, state: *State, args: []const [:0]const u8) !?u8 {
     }
     if (eql(u8, name, "help")) {
         write(1,
-            \\IZhyll  |  Linux  |  Landlock + Provenance Policy (Bloque B)
-            \\Builtins: cd [dir|-]  pwd  export K[=V]  unset K  echo [-n]  test/[ ]
-            \\          true  false  return  break  continue  workspace  policy  history  help  exit
-            \\Control:  if/elif/else/fi  for/in/do/done  while/until  case/in/esac  { ...; }  f() { ...; }  !
-            \\Syntax:   |  &&  ||  ;  <  >  >>  2>  2>>  2>&1  K=V  # comments
-            \\Expand:   $VAR  ${VAR:-def}  $((expr))  $(cmd)  globs (*.zig, fail-closed, never on $VAR)  ~
-            \\Modes:    default=readonly  |  -w/--workspace DIR (no delete)  |  -W/--workspace-dev DIR
+            \\IZhyll  |  Linux  |  Landlock + Provenance Policy (Bloque C)
+            \\Builtins: cd [dir|-]  pwd  export K[=V]  unset K  set [-euo pipefail|--]  echo [-n]  test/[ ]
+            \\          jobs  fg  bg  wait  kill  true  false  return  break  continue  workspace  policy  history  help  exit
+            \\Control:  if/elif/else/fi  for/in/do/done  while/until  case/in/esac  { ...; }  ( ... )  f() { ...; }  !  &
+            \\Syntax:   |  &&  ||  ;  &  <  <<  <<-  <<<  >  >>  2>  2>>  2>&1  K=V  # comments
+            \\Expand:   $VAR  ${VAR:-def}  $((expr))  $(cmd)  $!  globs (*.zig, fail-closed, never on $VAR)  ~
+            \\Modes:    default=readonly  |  -w/--workspace DIR  |  -W/--workspace-dev DIR  |  --agent (JSONL v1)
             \\
         );
         return 0;
@@ -574,7 +738,7 @@ fn runPreparedSimplePipeline(a: Allocator, state: *State, commands: []const Prep
             }
             if (only.redirects.len > 0) {
                 for (only.redirects) |r| {
-                    if (r.kind == .err_to_out) continue;
+                    if (r.kind == .err_to_out or r.inline_content != null) continue;
                     const fd = try host.openRedirect(r.target.?.ptr, r.kind);
                     _ = c.close(fd);
                 }
@@ -657,8 +821,12 @@ fn runPreparedSimplePipeline(a: Allocator, state: *State, commands: []const Prep
         launched += 1;
     }
     var result: u8 = 0;
-    for (pids[0..launched]) |pid| result = wait(pid);
-    return result;
+    var last_nonzero: u8 = 0;
+    for (pids[0..launched]) |pid| {
+        result = wait(pid);
+        if (result != 0) last_nonzero = result;
+    }
+    return if (state.options.pipefail and last_nonzero != 0) last_nonzero else result;
 }
 
 // ---------------------------------------------------------------------------
@@ -683,7 +851,7 @@ fn cloneList(a: Allocator, list: script.List) Allocator.Error!script.List {
         for (ao.rest, 0..) |cp, j| {
             rest[j] = .{ .op = cp.op, .pipeline = try clonePipeline(a, cp.pipeline) };
         }
-        out[i] = .{ .first = try clonePipeline(a, ao.first), .rest = rest };
+        out[i] = .{ .first = try clonePipeline(a, ao.first), .rest = rest, .background = ao.background };
     }
     return out;
 }
@@ -756,6 +924,10 @@ fn cloneNode(a: Allocator, node: script.Node) Allocator.Error!script.Node {
             .body = try cloneList(a, bg.body),
             .redirects = try cloneRedirects(a, bg.redirects),
         } },
+        .subshell => |ss| .{ .subshell = .{
+            .body = try cloneList(a, ss.body),
+            .redirects = try cloneRedirects(a, ss.redirects),
+        } },
         .func_def => |fd| blk: {
             const body = try a.create(script.Node);
             body.* = try cloneNode(a, fd.body.*);
@@ -800,7 +972,11 @@ fn withCompoundRedirects(
 
 fn evalIfBody(a: Allocator, state: *State, ifs: script.IfStmt) anyerror!void {
     for (ifs.branches) |br| {
+        const prev_cond = state.in_condition;
+        state.in_condition = true;
+        defer state.in_condition = prev_cond;
         try evalList(a, state, br.cond);
+        state.in_condition = prev_cond;
         if (state.shouldStop()) return;
         if (state.status == 0) {
             try evalList(a, state, br.body);
@@ -819,8 +995,14 @@ fn evalLoopBody(a: Allocator, state: *State, lp: script.LoopStmt) anyerror!void 
     defer state.loop_depth -= 1;
     var last_body_status: u8 = 0;
     while (true) {
-        try evalList(a, state, lp.cond);
-        if (state.exiting or state.returning or state.status == 130) return;
+        const prev_cond = state.in_condition;
+        state.in_condition = true;
+        evalList(a, state, lp.cond) catch |err| {
+            state.in_condition = prev_cond;
+            return err;
+        };
+        state.in_condition = prev_cond;
+        if (state.exiting or state.returning or state.errexit_triggered or state.status == 130) return;
         if (state.break_levels > 0) {
             state.break_levels -= 1;
             break;
@@ -913,6 +1095,29 @@ fn evalBraceBody(a: Allocator, state: *State, bg: script.BraceGroup) anyerror!vo
     try evalList(a, state, bg.body);
 }
 
+fn evalSubshellBody(a: Allocator, state: *State, ss: script.SubshellGroup) anyerror!void {
+    const pid = c.fork();
+    if (pid < 0) return error.Fork;
+    if (pid == 0) {
+        _ = c.signal(c.SIGINT, c.SIG_DFL);
+        _ = c.signal(c.SIGQUIT, c.SIG_DFL);
+        _ = c.signal(c.SIGPIPE, c.SIG_DFL);
+        detachChildReceipts(state);
+        state.interactive = false;
+        evalList(a, state, ss.body) catch |err| {
+            write(2, "izhyll: ");
+            write(2, @errorName(err));
+            write(2, "\n");
+            c._exit(switch (err) {
+                error.RemovalOrTruncationDenied, error.PlanNotAllowed, error.PolicyDenied, error.RedirectDenied => 126,
+                else => 2,
+            });
+        };
+        c._exit(state.status);
+    }
+    state.status = wait(pid);
+}
+
 fn evalNode(a: Allocator, state: *State, node: script.Node) anyerror!void {
     switch (node) {
         .simple => |s| {
@@ -935,6 +1140,7 @@ fn evalNode(a: Allocator, state: *State, node: script.Node) anyerror!void {
         .for_stmt => |fs| try withCompoundRedirects(a, state, fs.redirects, evalForBody, fs),
         .case_stmt => |cs| try withCompoundRedirects(a, state, cs.redirects, evalCaseBody, cs),
         .brace_group => |bg| try withCompoundRedirects(a, state, bg.redirects, evalBraceBody, bg),
+        .subshell => |ss| try withCompoundRedirects(a, state, ss.redirects, evalSubshellBody, ss),
         .func_def => |fd| {
             const fa = state.func_arena.allocator();
             const key = try fa.dupe(u8, fd.name);
@@ -992,6 +1198,7 @@ fn evalPipeline(a: Allocator, state: *State, pl: script.Pipeline) anyerror!void 
                 _ = c.signal(c.SIGINT, c.SIG_DFL);
                 _ = c.signal(c.SIGQUIT, c.SIG_DFL);
                 _ = c.signal(c.SIGPIPE, c.SIG_DFL);
+                detachChildReceipts(state);
                 if (input != -1 and c.dup2(input, 0) < 0) c._exit(125);
                 if (fds[1] != -1 and c.dup2(fds[1], 1) < 0) c._exit(125);
                 for ([_]c_int{ input, fds[0], fds[1] }) |fd| if (fd >= 0) {
@@ -1016,8 +1223,12 @@ fn evalPipeline(a: Allocator, state: *State, pl: script.Pipeline) anyerror!void 
             launched += 1;
         }
         var result: u8 = 0;
-        for (pids[0..launched]) |pid| result = wait(pid);
-        state.status = result;
+        var last_nonzero: u8 = 0;
+        for (pids[0..launched]) |pid| {
+            result = wait(pid);
+            if (result != 0) last_nonzero = result;
+        }
+        state.status = if (state.options.pipefail and last_nonzero != 0) last_nonzero else result;
     }
 
     if (pl.negated) {
@@ -1025,28 +1236,115 @@ fn evalPipeline(a: Allocator, state: *State, pl: script.Pipeline) anyerror!void 
     }
 }
 
-fn evalAndOr(a: Allocator, state: *State, ao: script.AndOr) anyerror!void {
-    try evalPipeline(a, state, ao.first);
+fn describeAndOr(ao: script.AndOr) []const u8 {
+    if (ao.first.stages.len > 0) {
+        switch (ao.first.stages[0]) {
+            .simple => |s| if (s.words.len > 0) return s.words[0],
+            .subshell => return "(...)",
+            .brace_group => return "{...}",
+            .if_stmt => return "if...",
+            .while_stmt => return "while...",
+            .for_stmt => return "for...",
+            .case_stmt => return "case...",
+            .func_def => |fd| return fd.name,
+        }
+    }
+    return "job";
+}
+
+fn evalAndOrFg(a: Allocator, state: *State, ao: script.AndOr) anyerror!void {
+    const has_rest = ao.rest.len > 0;
+    const prev_cond = state.in_condition;
+    if (has_rest or ao.first.negated) state.in_condition = true;
+    evalPipeline(a, state, ao.first) catch |err| {
+        state.in_condition = prev_cond;
+        return err;
+    };
+    state.in_condition = prev_cond;
     if (state.shouldStop()) return;
-    for (ao.rest) |cp| {
+
+    for (ao.rest, 0..) |cp, idx| {
         const should_run = switch (cp.op) {
             .and_if => state.status == 0,
             .or_if => state.status != 0,
         };
         if (!should_run) continue;
-        try evalPipeline(a, state, cp.pipeline);
+        const is_last = idx + 1 == ao.rest.len;
+        if (!is_last or cp.pipeline.negated) state.in_condition = true;
+        evalPipeline(a, state, cp.pipeline) catch |err| {
+            state.in_condition = prev_cond;
+            return err;
+        };
+        state.in_condition = prev_cond;
         if (state.shouldStop()) return;
     }
+}
+
+fn evalAndOr(a: Allocator, state: *State, ao: script.AndOr) anyerror!void {
+    if (ao.background) {
+        const pid = c.fork();
+        if (pid < 0) return error.Fork;
+        if (pid == 0) {
+            jobs.putInProcessGroup(0, 0);
+            _ = c.signal(c.SIGINT, c.SIG_IGN);
+            _ = c.signal(c.SIGQUIT, c.SIG_IGN);
+            _ = c.signal(c.SIGPIPE, c.SIG_DFL);
+            const devnull = std.os.linux.open("/dev/null", .{ .ACCMODE = .RDONLY }, 0);
+            if (std.os.linux.errno(devnull) == .SUCCESS) {
+                const dn: c_int = @intCast(devnull);
+                if (dn != 0) {
+                    _ = c.dup2(dn, 0);
+                    _ = c.close(dn);
+                }
+            }
+            detachChildReceipts(state);
+            state.interactive = false;
+            var fg = ao;
+            fg.background = false;
+            evalAndOrFg(a, state, fg) catch |err| {
+                write(2, "izhyll: ");
+                write(2, @errorName(err));
+                write(2, "\n");
+                c._exit(switch (err) {
+                    error.RemovalOrTruncationDenied, error.PlanNotAllowed, error.PolicyDenied, error.RedirectDenied => 126,
+                    else => 2,
+                });
+            };
+            c._exit(state.status);
+        }
+        const child_pid: i32 = @intCast(pid);
+        jobs.putInProcessGroup(child_pid, child_pid);
+        const id = try state.jobs_table.add(child_pid, &.{child_pid}, describeAndOr(ao), .running);
+        state.last_bg_pid = child_pid;
+        if (state.interactive) {
+            var buf: [64]u8 = undefined;
+            const msg = std.fmt.bufPrint(&buf, "[{d}] {d}\n", .{ id, child_pid }) catch "";
+            write(2, msg);
+        }
+        state.status = 0;
+        return;
+    }
+    try evalAndOrFg(a, state, ao);
 }
 
 fn evalList(a: Allocator, state: *State, list: script.List) anyerror!void {
     for (list) |ao| {
         try evalAndOr(a, state, ao);
         if (state.shouldStop()) return;
+        const negated_only = ao.rest.len == 0 and ao.first.negated;
+        if (state.options.errexit and !state.in_condition and !negated_only and state.status != 0) {
+            state.errexit_triggered = true;
+            return;
+        }
     }
 }
 
 pub fn evaluate(a: Allocator, state: *State, input: []const u8) anyerror!void {
-    const list = try script.parse(a, input);
+    var extracted = try heredoc.extractAll(a, input);
+    defer extracted.deinit(a);
+    const prev_docs = state.heredocs;
+    state.heredocs = extracted.docs;
+    defer state.heredocs = prev_docs;
+    const list = try script.parse(a, extracted.rewritten);
     try evalList(a, state, list);
 }

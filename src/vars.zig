@@ -108,6 +108,8 @@ pub const LookupContext = struct {
     env_fallback: ?*const fn (name: []const u8) ?[]const u8 = null,
     last_status: u8 = 0,
     pid: i32 = 0,
+    last_bg_pid: ?i32 = null,
+    nounset: bool = true,
     positional: []const []const u8 = &.{},
     script_name: []const u8 = "izhyll",
     cmd_sub_ctx: ?*anyopaque = null,
@@ -251,17 +253,26 @@ const Expander = struct {
                 try self.appendParam(res.output, !quoted);
                 return;
             },
-            '?', '#', '$', '0'...'9' => {
+            '?', '#', '$', '!', '0'...'9' => {
                 self.i += 1;
                 var num_buf: [16]u8 = undefined;
                 const val: []const u8 = switch (c) {
                     '?' => std.fmt.bufPrint(&num_buf, "{d}", .{self.ctx.last_status}) catch unreachable,
                     '$' => std.fmt.bufPrint(&num_buf, "{d}", .{self.ctx.pid}) catch unreachable,
+                    '!' => if (self.ctx.last_bg_pid) |bp|
+                        (std.fmt.bufPrint(&num_buf, "{d}", .{bp}) catch unreachable)
+                    else if (self.ctx.nounset)
+                        return ExpandError.UnsetParameter
+                    else
+                        "",
                     '#' => std.fmt.bufPrint(&num_buf, "{d}", .{self.ctx.positional.len}) catch unreachable,
                     '0' => self.ctx.script_name,
                     else => blk: {
                         const idx = c - '0';
-                        if (idx == 0 or idx > self.ctx.positional.len) return ExpandError.UnsetParameter;
+                        if (idx == 0 or idx > self.ctx.positional.len) {
+                            if (self.ctx.nounset) return ExpandError.UnsetParameter;
+                            break :blk "";
+                        }
                         break :blk self.ctx.positional[idx - 1];
                     },
                 };
@@ -277,7 +288,7 @@ const Expander = struct {
                     const name = self.raw[nstart..self.i];
                     if (!isValidName(name) or self.i >= self.raw.len or self.raw[self.i] != '}') return ExpandError.ExpectedClosingBrace;
                     self.i += 1;
-                    const v = self.lookup(name) orelse return ExpandError.UnsetParameter;
+                    const v = self.lookup(name) orelse if (self.ctx.nounset) return ExpandError.UnsetParameter else "";
                     var len_buf: [24]u8 = undefined;
                     const s = std.fmt.bufPrint(&len_buf, "{d}", .{v.len}) catch unreachable;
                     try self.appendParam(s, !quoted);
@@ -289,7 +300,7 @@ const Expander = struct {
                 if (!isValidName(name)) return ExpandError.ExpectedParameter;
                 if (self.i < self.raw.len and self.raw[self.i] == '}') {
                     self.i += 1;
-                    const val = self.lookup(name) orelse return ExpandError.UnsetParameter;
+                    const val = self.lookup(name) orelse if (self.ctx.nounset) return ExpandError.UnsetParameter else "";
                     try self.appendParam(val, !quoted);
                     return;
                 }
@@ -323,7 +334,7 @@ const Expander = struct {
                 if (std.ascii.isAlphabetic(c) or c == '_') {
                     const start = self.i;
                     while (self.i < self.raw.len and (std.ascii.isAlphanumeric(self.raw[self.i]) or self.raw[self.i] == '_')) self.i += 1;
-                    const val = self.lookup(self.raw[start..self.i]) orelse return ExpandError.UnsetParameter;
+                    const val = self.lookup(self.raw[start..self.i]) orelse if (self.ctx.nounset) return ExpandError.UnsetParameter else "";
                     try self.appendParam(val, !quoted);
                 } else {
                     return ExpandError.ExpectedParameter;
@@ -508,6 +519,51 @@ pub fn expandPattern(allocator: std.mem.Allocator, raw_word: []const u8, ctx: Lo
     errdefer allocator.free(bytes);
     const atoms = try ex.atoms.toOwnedSlice(allocator);
     return .{ .bytes = bytes, .atoms = atoms, .provenance = ex.prov };
+}
+
+/// Expand `$VAR`, `${...}`, `$((...))`, `$(...)`, and `\$`/`\\` inside an
+/// unquoted heredoc body while preserving quotes (`'`, `"`) verbatim.
+pub fn expandHeredocBody(allocator: std.mem.Allocator, body: []const u8, ctx: LookupContext) ExpandError![]u8 {
+    var ex = Expander{ .allocator = allocator, .raw = body, .ctx = ctx, .track_atoms = false };
+    defer ex.out.deinit(allocator);
+    while (ex.i < ex.raw.len) {
+        const c = ex.raw[ex.i];
+        switch (c) {
+            '\\' => {
+                if (ex.i + 1 < ex.raw.len) {
+                    const n = ex.raw[ex.i + 1];
+                    switch (n) {
+                        '$', '\\', '`' => {
+                            try ex.pushByte(n, true);
+                            ex.i += 2;
+                            continue;
+                        },
+                        '\n' => {
+                            ex.i += 2;
+                            continue;
+                        },
+                        else => {},
+                    }
+                }
+                try ex.pushByte(c, true);
+                ex.i += 1;
+            },
+            '`' => return ExpandError.NoCommandSubstitution,
+            '$' => {
+                ex.i += 1;
+                if (ex.i >= ex.raw.len or ex.raw[ex.i] == ' ' or ex.raw[ex.i] == '\t' or ex.raw[ex.i] == '\n') {
+                    try ex.pushByte('$', true);
+                } else {
+                    try ex.expandParam(true);
+                }
+            },
+            else => {
+                try ex.pushByte(c, true);
+                ex.i += 1;
+            },
+        }
+    }
+    return ex.out.toOwnedSlice(allocator);
 }
 
 // ---------------------------------------------------------------------------

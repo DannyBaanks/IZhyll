@@ -72,7 +72,29 @@ izhyll --preview-argv printf '%s\n' 'ISyCo Git' '$H' ''
 izhyll --lex 'cat <in >out 2>&1 | wc'
 ```
 
-## Límites actuales (pendientes para Bloques C y D)
+## Modo Agente (`--agent`), control de trabajos, heredocs y Fuzzer Deletista (Bloque C)
 
-- Faltan control de trabajos (`&`, `Ctrl-Z`, `fg/bg/jobs`), el modo JSONL `izhyll --agent` y funciones de recuperación/dataflow.
+```bash
+# Protocolo JSONL v1 para agentes dentro de Landlock + recibos SHA-256
+printf '{"v":1,"id":"1","action":"exec_argv","argv":["/usr/bin/printf","<%%s>\\n","ISyCo Git"]}\n' \
+  | izhyll --workspace-dev . --receipts /tmp/agent.jsonl --agent
+
+# Heredocs y here-strings funcionan incluso en modo readonly (memfd_create/pipe, cero /tmp)
+izhyll -c $'WHO="ISyCo Git"\ncat <<EOF\nhola $WHO $((2+3))\nEOF\ncat <<< "inline:$WHO"'
+
+# Subshells, set -euo pipefail y control de trabajos
+izhyll -c 'set -euo pipefail; ( cd src; pwd ); sleep 5 & jobs; kill -TERM %1; wait %1 || true'
+
+# Fuzzer Deletista diferencial (Bash vs IZhyll + oráculo Landlock en /tmp desechable)
+python3 -I tests/fuzz_deletist.py --cases 200 --seed 20261219 --json
+```
+
+- **`izhyll --agent`**: atiende peticiones JSONL v1 (`ping`, `workspace`, `preview`, `exec_argv` sin parsing de shell, `exec_shell` con motor IZhyll) heredando Landlock, con timeout (mata el grupo de procesos y retorna `124`), tope de salida y recibo SHA-256 por llamada.
+- **Control de trabajos**: `&`, `$!`, `jobs`, `fg`, `bg`, `wait`, `kill` con grupos de procesos aislados.
+- **Heredocs / here-strings / subshells / `set`**: `<<EOF`, `<<'EOF'`, `<<-EOF`, `<<<`, `( ... )` y `set -e`/`-u`/`-o pipefail`/`--`.
+- **Regresiones verificadas**: `CLAUDE-INCIDENT-20261217-001` (Opus 5.5) y `CLAUDE-INCIDENT-20261219-002` (Sonnet 5.5, 3 workers ZiGit), más el **Fuzzer Deletista** con 0 escapes.
+
+## Límites actuales (pendientes para Bloque D)
+
+- Faltan papelera/recuperación acotada (undo dentro del workspace) y pipelines de dataflow tipado.
 - Landlock no aísla red, IPC ni metadatos de archivos; usa solo programas de confianza y mantén `/bin/bash` como shell de login.

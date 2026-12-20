@@ -25,14 +25,15 @@ python3 -I tests/cli.py -v
 python3 -I tests/shell.py -v
 ```
 
-## Release build
+## Release build & Fuzzer Deletista
 
 ```sh
-zig build -Doptimize=ReleaseSafe -j1 --prefix .runs/bloque-a-release
-IZHYLL_BIN="$PWD/.runs/bloque-a-release/bin/izhyll" python3 -I tests/cli.py -v
-IZHYLL_BIN="$PWD/.runs/bloque-a-release/bin/izhyll" python3 -I tests/shell.py -v
+zig build -Doptimize=ReleaseSafe -j1 --prefix .runs/bloque-c-release
+IZHYLL_BIN="$PWD/.runs/bloque-c-release/bin/izhyll" python3 -I tests/cli.py -v
+IZHYLL_BIN="$PWD/.runs/bloque-c-release/bin/izhyll" python3 -I tests/shell.py -v
+IZHYLL_BIN="$PWD/.runs/bloque-c-release/bin/izhyll" python3 -I tests/fuzz_deletist.py --cases 200 --seed 20261219 --json
 ```
 
 ## Scope
 
-Supports pipelines (`|`, `!`, `&&`, `||`, `;`), redirections (`<`, `>`, `>>`, `2>`, `2>>`, `2>&1`), local and per-command assignments (`K=V`), rich parameter expansions without word-splitting (`${VAR:-def}`, `${VAR:+alt}`, `${#VAR}`, `${VAR#pre}`, `${VAR%suf}`, `$?`, `$$`, `$0..$9`), checked integer arithmetic (`$((...))`), Landlock-preserving command substitution (`$(...)`), provenance-aware fail-closed globbing (`*.zig`, never expanding `$VAR`), full control flow (`if/elif/else/fi`, `for`, `while/until`, `case`, `{ ...; }`, functions with `return`/`break`/`continue`, `test`/`[ ]`), GNU Readline interactive sessions, and SHA-256 chained receipts. Job control, `izhyll --agent`, and recovery/dataflow remain upcoming blocks. Keep your usual login shell.
+Supports pipelines (`|`, `!`, `&&`, `||`, `;`, `&`), redirections (`<`, `<<`, `<<-`, `<<<` via zero-filesystem `memfd_create`/pipe, `>`, `>>`, `2>`, `2>>`, `2>&1`), local and per-command assignments (`K=V`), rich parameter expansions without word-splitting (`${VAR:-def}`, `${VAR:+alt}`, `${#VAR}`, `${VAR#pre}`, `${VAR%suf}`, `$?`, `$$`, `$!`, `$#`, `$0..$9`), checked integer arithmetic (`$((...))`), Landlock-preserving command substitution (`$(...)`), provenance-aware fail-closed globbing (`*.zig`, never expanding `$VAR`), full control flow (`if/elif/else/fi`, `for`, `while/until`, `case`, `{ ...; }`, `( ... )` subshells, functions with `return`/`break`/`continue`, `test`/`[ ]`), `set -e/-u/-o pipefail/--`, POSIX job control (`&`, `jobs`, `fg`, `bg`, `wait`, `kill`), structured JSONL v1 agent protocol (`izhyll --agent` with `preview`, `exec_argv`, `exec_shell`, timeout, output cap, and SHA-256 receipts), GNU Readline interactive sessions, and the differential Fuzzer Deletista (`tests/fuzz_deletist.py`). Recovery/safe-trash and typed dataflow remain upcoming Block D work. Keep your usual login shell.

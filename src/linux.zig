@@ -68,7 +68,7 @@ pub fn openRedirect(path: [*:0]const u8, kind: contracts.RedirectKind) !c_int {
             .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true },
             0o644,
         ),
-        .err_to_out => return error.InvalidRedirect,
+        .err_to_out, .heredoc, .heredoc_strip, .herestring => return error.InvalidRedirect,
     };
     if (linux.errno(fd) != .SUCCESS) return error.CannotOpenRedirect;
     return @intCast(fd);

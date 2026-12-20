@@ -66,4 +66,7 @@ test {
     _ = contracts;
     _ = lex;
     _ = typed;
+    _ = @import("agent.zig");
+    _ = @import("jobs.zig");
+    _ = @import("heredoc.zig");
 }

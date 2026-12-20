@@ -173,7 +173,7 @@ pub fn evaluateRedirect(
 ) !contracts.PolicyVerdict {
     _ = provenance;
     switch (kind) {
-        .in, .err_to_out => return allow(),
+        .in, .heredoc, .heredoc_strip, .herestring, .err_to_out => return allow(),
         else => {},
     }
     if (scope.mode == .readonly) return deny(.redirect_denied_in_readonly, null);
