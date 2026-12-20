@@ -51,6 +51,47 @@ fn monotonicMs() i64 {
     return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
 }
 
+extern "c" var environ: [*:null]const ?[*:0]const u8;
+
+fn sendDesktopNotificationDetached(allocator: std.mem.Allocator, raw_title: []const u8, raw_body: []const u8) void {
+    const title_src = if (raw_title.len > 0) raw_title else "IZhyll Console";
+    const title_cap = @min(title_src.len, 120);
+    const body_cap = @min(raw_body.len, 400);
+    const title_z = allocator.dupeZ(u8, title_src[0..title_cap]) catch return;
+    defer allocator.free(title_z);
+    const body_z = allocator.dupeZ(u8, raw_body[0..body_cap]) catch return;
+    defer allocator.free(body_z);
+    for (title_z) |*ch| if (ch.* < 0x20 or ch.* == 0x7f) {
+        ch.* = ' ';
+    };
+    for (body_z) |*ch| if (ch.* < 0x20 or ch.* == 0x7f) {
+        ch.* = ' ';
+    };
+    const path: [*:0]const u8 = "/usr/bin/notify-send";
+    if (linux.errno(linux.access(path, linux.X_OK)) != .SUCCESS) return;
+    const child = linux.fork();
+    if (child > std.math.maxInt(isize)) return;
+    if (child == 0) {
+        const grandchild = linux.fork();
+        if (grandchild == 0) {
+            _ = linux.setsid();
+            const argv = [_:null]?[*:0]const u8{
+                path,
+                "--app-name=IZhyll Console",
+                "--",
+                title_z.ptr,
+                body_z.ptr,
+                null,
+            };
+            _ = linux.execve(path, &argv, environ);
+            linux.exit_group(127);
+        }
+        linux.exit_group(0);
+    }
+    var st: u32 = 0;
+    _ = linux.waitpid(@intCast(child), &st, 0);
+}
+
 fn mapTabPos(pos: ui_config.TabPosition) ui_chrome.TabPosition {
     return switch (pos) {
         .sidebar_left => .sidebar_left,
@@ -726,6 +767,26 @@ pub fn main(init: std.process.Init) !void {
 
         const bytes_read = try mgr.pump(if (needs_redraw) 1 else 16, now_ms);
         if (bytes_read > 0) needs_redraw = true;
+
+        // Dispatch OSC 52 clipboard writes and OSC 9/777 desktop notifications once per event
+        for (mgr.panes.items) |*pane| {
+            if (pane.emu.last_clipboard_b64) |b64| {
+                if (window_mod.decodeOsc52Payload(allocator, b64) catch null) |decoded| {
+                    defer allocator.free(decoded);
+                    window_mod.setClipboardText(allocator, decoded) catch {};
+                }
+                pane.emu.allocator.free(b64);
+                pane.emu.last_clipboard_b64 = null;
+            }
+            if (pane.emu.last_notification) |notif| {
+                if (cli.smoke_frames == null) {
+                    sendDesktopNotificationDetached(allocator, notif.title, notif.body);
+                }
+                pane.emu.allocator.free(notif.title);
+                pane.emu.allocator.free(notif.body);
+                pane.emu.last_notification = null;
+            }
+        }
 
         // Keep Agent HUD SHA-256 receipt feed synced to active pane
         const active_pane_id = mgr.mux.activePaneId();

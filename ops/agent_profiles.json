@@ -1,0 +1,162 @@
+{
+  "schema_version": 1,
+  "description": "Least-privilege Linux Landlock launch profile catalog for IZhyll Console Command Palette and CLI launchers.",
+  "defaults": {
+    "mode": "readonly",
+    "safe_delete": false,
+    "receipts_dir": "$XDG_STATE_HOME/izhyll/receipts",
+    "term": "xterm-256color",
+    "colorterm": "truecolor"
+  },
+  "profiles": [
+    {
+      "id": "shell-ro",
+      "label": "IZhyll Read-Only Cage",
+      "category": "Safety",
+      "badge": "RO",
+      "mode": "readonly",
+      "safe_delete": false,
+      "argv": [
+        "izhyll",
+        "--readonly"
+      ],
+      "allow_write": [],
+      "env": {},
+      "receipts_enabled": true,
+      "description": "Launch IZhyll in kernel-enforced read-only Landlock mode with no write, create, truncate, or delete permissions."
+    },
+    {
+      "id": "shell-dev",
+      "label": "IZhyll Workspace Dev + Safe-Trash",
+      "category": "Safety",
+      "badge": "DEV",
+      "mode": "workspace_dev",
+      "safe_delete": true,
+      "argv": [
+        "izhyll",
+        "--workspace-dev",
+        "$WORKSPACE",
+        "--safe-delete"
+      ],
+      "allow_write": [
+        "$WORKSPACE",
+        "$HOME/.local/share/izhyll"
+      ],
+      "env": {},
+      "receipts_enabled": true,
+      "description": "Interactive IZhyll workspace development cage with scoped writes and recoverable safe-trash deletion."
+    },
+    {
+      "id": "codex",
+      "label": "Codex CLI (Landlock Caged)",
+      "category": "Agent",
+      "badge": "DEV",
+      "mode": "workspace_dev",
+      "safe_delete": true,
+      "argv": [
+        "codex"
+      ],
+      "allow_write": [
+        "$WORKSPACE",
+        "$HOME/.codex",
+        "/dev/ptmx",
+        "/dev/pts"
+      ],
+      "env": {
+        "IZHYLL_AGENT": "codex"
+      },
+      "receipts_enabled": true,
+      "description": "Run Codex CLI inside a Landlock workspace_dev cage with minimal state and PTY write grants plus safe-trash deletion.",
+      "notes": "Ephemeral auth hygiene: keep session tokens short-lived and isolated inside $HOME/.codex; rotate or purge cached credentials after use and never broaden write grants beyond $WORKSPACE and $HOME/.codex."
+    },
+    {
+      "id": "agy",
+      "label": "Antigravity AGY (Landlock Caged)",
+      "category": "Agent",
+      "badge": "DEV",
+      "mode": "workspace_dev",
+      "safe_delete": true,
+      "argv": [
+        "agy"
+      ],
+      "allow_write": [
+        "$WORKSPACE",
+        "$HOME/.gemini/antigravity-cli",
+        "$HOME/.gemini/state.json",
+        "/dev/ptmx",
+        "/dev/pts"
+      ],
+      "env": {
+        "IZHYLL_AGENT": "agy"
+      },
+      "receipts_enabled": true,
+      "description": "Run Antigravity AGY inside a Landlock workspace_dev cage with writes limited to the workspace, CLI state, and PTY devices."
+    },
+    {
+      "id": "claude",
+      "label": "Claude Code (Strict Safe-Trash Cage)",
+      "category": "Agent",
+      "badge": "DEV",
+      "mode": "workspace_dev",
+      "safe_delete": true,
+      "argv": [
+        "claude"
+      ],
+      "allow_write": [
+        "$WORKSPACE",
+        "$HOME/.claude",
+        "$HOME/.claude.json",
+        "/dev/ptmx",
+        "/dev/pts"
+      ],
+      "env": {
+        "IZHYLL_AGENT": "claude"
+      },
+      "receipts_enabled": true,
+      "description": "Run Claude Code inside a strict Landlock workspace_dev cage with minimal config/state writes and recoverable safe-trash.",
+      "notes": "Anti-rm -rf protection: Landlock confines all filesystem mutations to the declared allow_write paths while safe-trash intercepts destructive deletions so removed workspace files remain recoverable."
+    },
+    {
+      "id": "isycode",
+      "label": "ISyCode CLI (Landlock Caged)",
+      "category": "Agent",
+      "badge": "DEV",
+      "mode": "workspace_dev",
+      "safe_delete": true,
+      "argv": [
+        "isycode"
+      ],
+      "allow_write": [
+        "$WORKSPACE",
+        "$XDG_CONFIG_HOME/isycode",
+        "$XDG_CACHE_HOME/isycode",
+        "/dev/ptmx",
+        "/dev/pts"
+      ],
+      "env": {
+        "IZHYLL_AGENT": "isycode"
+      },
+      "receipts_enabled": true,
+      "description": "Run ISyCode CLI inside a Landlock workspace_dev cage with writes limited to the workspace, XDG config/cache directories, and PTY devices."
+    },
+    {
+      "id": "bash-safe",
+      "label": "Legacy Bash Inside Landlock Cage",
+      "category": "Legacy",
+      "badge": "SAFE",
+      "mode": "workspace_safe",
+      "safe_delete": false,
+      "argv": [
+        "/bin/bash",
+        "--noprofile"
+      ],
+      "allow_write": [
+        "$WORKSPACE"
+      ],
+      "env": {},
+      "receipts_enabled": true,
+      "description": "Run legacy Bash without startup profiles inside a Landlock workspace_safe cage limited strictly to $WORKSPACE.",
+      "notes": "Kernel-enforced zero-deletion guarantee: even when executing legacy Bash scripts (including destructive recursive removals), Landlock denies unlink and rmdir operations and blocks all writes outside $WORKSPACE."
+    }
+  ]
+}
