@@ -14,7 +14,7 @@ jobs:
       - name: Install system dependencies (readline + Zig 0.16.0)
         run: |
           sudo apt-get update
-          sudo apt-get install -y libreadline-dev curl xz-utils
+          sudo apt-get install -y libreadline-dev curl xz-utils libsdl2-dev libgl-dev libfontconfig-dev libfreetype-dev libharfbuzz-dev xvfb mesa-utils libgl1-mesa-dri tmux htop
           curl -fsSL https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz -o /tmp/zig.tar.xz
           mkdir -p "$HOME/.local/opt"
           tar -xf /tmp/zig.tar.xz -C "$HOME/.local/opt"
@@ -25,17 +25,35 @@ jobs:
           zig version
           uname -a
 
-      - name: Zig unit tests
+      - name: Zig unit tests (shell + VT + UI pure-Zig)
         run: zig build test -j1 --summary all
 
-      - name: Build ReleaseSafe binary
-        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline -j1
+      - name: Zig unit tests (GPU console modules)
+        run: zig build test-console -j1 --summary all
+
+      - name: Build ReleaseSafe binaries (izhyll + izhyll-console)
+        run: |
+          zig build -Doptimize=ReleaseSafe -Dcpu=baseline -j1
+          zig build console -Doptimize=ReleaseSafe -Dcpu=baseline -j1
+          ./zig-out/bin/izhyll --version
+          ./zig-out/bin/izhyll-console --version
 
       - name: CLI diagnostic & receipt verification suite
         run: IZHYLL_BIN="$PWD/zig-out/bin/izhyll" python3 -I tests/cli.py -v
 
       - name: End-to-end shell, Landlock, incident regressions & PTY suite
         run: IZHYLL_BIN="$PWD/zig-out/bin/izhyll" python3 -I tests/shell.py -v
+
+      - name: Headless VT500/xterm/DEC-2026 & Kitty keyboard oracle
+        run: IZHYLL_BIN="$PWD/zig-out/bin/izhyll" python3 -I tests/term_oracle.py -v
+
+      - name: Headless OpenGL 3.3 Core console, Zero-Top-Tabs HUD & TUI parity suite
+        run: |
+          IZHYLL_BIN="$PWD/zig-out/bin/izhyll" python3 -I tests/ui_smoke.py -v
+          IZHYLL_BIN="$PWD/zig-out/bin/izhyll" python3 -I tests/ui_hud_test.py -v
+          IZHYLL_BIN="$PWD/zig-out/bin/izhyll" python3 -I tests/tui_parity.py -v
+          python3 -I ops/desktop_integration.py --self-test
+          python3 -I ops/package_deb.py --self-test
 
       - name: Python persistent agent client self-test
         run: IZHYLL_BIN="$PWD/zig-out/bin/izhyll" python3 -I ops/izhyll_client.py --self-test

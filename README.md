@@ -142,7 +142,8 @@ Additional flags:
 
 <img src="docs/assets/architecture.png" alt="IZhyll dual-entry architecture with 3 safety layers" width="100%">
 
-- **Shell engine**: pipelines (`|`, `!`, `&&`, `||`, `;`, `&`), redirections (`<`, `<<`, `<<-`, `<<<`, `>`, `>>`, `2>`, `2>>`, `2>&1`), local &amp; per-command assignments, parameter expansions (`${VAR:-def}`, `${VAR:+alt}`, `${#VAR}`, `${VAR#pre}`, `${VAR%suf}`, `$?`, `$$`, `$!`, `$#`, `$0..$9`), checked integer arithmetic (`$((...))`), Landlock-inheriting `$(...)`, fail-closed provenance globs (`*.zig`), full control flow (`if`/`elif`/`else`/`fi`, `for`, `while`/`until`, `case`, `{ ...; }`, `( ... )` subshells, functions with `return`/`break`/`continue`, `test`/`[ ]`), `set -e/-u/-o pipefail/--`, POSIX job control (`&`, `jobs`, `fg`, `bg`, `wait`, `kill`), `alias`/`unalias`, `trap` (`EXIT`/`ERR`/signals).
+- **Shell engine (`izhyll`)**: pipelines (`|`, `!`, `&&`, `||`, `;`, `&`), redirections (`<`, `<<`, `<<-`, `<<<`, `>`, `>>`, `2>`, `2>>`, `2>&1`), local &amp; per-command assignments, parameter expansions (`${VAR:-def}`, `${VAR:+alt}`, `${#VAR}`, `${VAR#pre}`, `${VAR%suf}`, `$?`, `$$`, `$!`, `$#`, `$0..$9`, non-splitting `"$@"`/`"$*"`), checked integer arithmetic (`$((...))`), Landlock-inheriting `$(...)`, fail-closed provenance globs (`*.zig`), full control flow (`if`/`elif`/`else`/`fi`, `for`, `while`/`until`, `case`, `{ ...; }`, `( ... )` subshells, functions with `local`/`shift`/`return`/`break`/`continue`, `test`/`[ ]`, `[[ ... ]]` with glob `==` and linear-time Thompson-NFA `=~` + `BASH_REMATCH`), `source`/`.`, `eval`, `exec`, `read [-r -p -n]`, `printf`, `type`, `command`, `set -e/-u/-o pipefail/--`, POSIX job control (`&`, `jobs`, `fg`, `bg`, `wait`, `kill`), `alias`/`unalias`, `trap` (`EXIT`/`ERR`/signals), and secret-redacting persistent history + auto-quoting completion (`~/.local/share/izhyll/history`).
+- **Native GPU terminal (`izhyll-console`)**: separate `zig build console` binary (**4.86 MiB** `ReleaseSafe`, SDL2 + OpenGL 3.3 Core + FreeType2 + Fontconfig + HarfBuzz) with a full VT500/xterm/DEC-`?2026`/Kitty Keyboard engine, Linux PTY + `epoll` multiplexer, binary splits with per-pane Landlock isolation, customizable **Zero-Top-Tabs** chrome (`sidebar_left`/`sidebar_right`/`bottom`/`hidden` zen mode, hot-reloaded from `~/.config/izhyll/ui.json`, 5 themes including `nebius`), fuzzy Command Palette (`Ctrl+Shift+P`), live Agent HUD (`Ctrl+Shift+A`) streaming SHA-256 receipts &amp; 1-click safe-trash `undo`, OSC 52 clipboard, OSC 9/777 desktop notifications, and Ubuntu/GNOME `.desktop` + `.deb` packaging (`ops/desktop_integration.py`, `ops/package_deb.py`).
 - **Bounded recovery (`src/trash.zig`)**: `trash`, `undo`/`restore`, `trash-list`, `trash-purge` with SHA-256 manifests and strict symlink safety (never follows symlinks outside workspace).
 - **Native dataflow (`src/dataflow.zig`)**: `df from-csv | to-csv | to-table | where | select | sort-by | group-count | stats` in pure Zig with zero filesystem I/O.
 
@@ -172,15 +173,20 @@ with IzhyllSession(
 
 ## Verification
 
-Latest full `ReleaseSafe` run (`910811e`, Linux x86_64, Landlock ABI 3+):
+Latest full **`v1.0.0`** `ReleaseSafe -Dcpu=baseline` run (Linux x86_64, Landlock ABI 3+, hashed benchmarks in [`evidence/console-v1/`](evidence/console-v1/bench_report.json)):
 
 | Gate | Command | Result |
 |---|---|---|
-| Zig unit tests | `zig build test -j1 --summary all` | **135/135 passed** (`227ms`) |
-| CLI diagnostics &amp; tamper check | `python3 -I tests/cli.py -v` | **6/6 OK** (`0.019s`) |
-| Shell E2E, PTY &amp; incident regressions | `python3 -I tests/shell.py -v` | **30/30 OK** (`0.613s`) |
-| Persistent Python agent client | `python3 -I ops/izhyll_client.py --self-test` | **3/3 OK** (`0.841s`) |
-| **Fuzzer Deletista** (Bash vs IZhyll) | `python3 -I tests/fuzz_deletist.py --cases 200 --seed 20261219 --json` | **200/200 PASS** (`2.156s`, **62/62** Bash catastrophes prevented, **0** escapes) |
+| Zig unit tests (shell + VT + UI) | `zig build test -j1 --summary all` | **226/226 passed** (`717ms`) |
+| Zig console tests (SDL2/GL/FT/HB) | `zig build test-console -j1 --summary all` | **PASS** |
+| CLI diagnostics &amp; tamper check | `python3 -I tests/cli.py -v` | **6/6 OK** |
+| Shell E2E, M5 builtins, PTY &amp; incidents | `python3 -I tests/shell.py -v` | **32/32 OK** |
+| VT500/xterm/DEC-2026 &amp; Kitty oracle | `python3 -I tests/term_oracle.py -v` | **3/3 OK** |
+| OpenGL 3.3 console, HUD &amp; TUI parity | `python3 -I tests/ui_smoke.py -v && python3 -I tests/ui_hud_test.py -v && python3 -I tests/tui_parity.py -v` | **9/9 OK** (`tmux`, `htop`, `codex`/`agy`/`claude`, `Xvfb`) |
+| Desktop &amp; `.deb` packager | `python3 -I ops/desktop_integration.py --self-test && python3 -I ops/package_deb.py --self-test` | **PASS** (`2.40 MiB` `.deb`) |
+| Persistent Python agent client | `python3 -I ops/izhyll_client.py --self-test` | **3/3 OK** |
+| **Fuzzer Deletista** (Bash vs IZhyll) | `python3 -I tests/fuzz_deletist.py --cases 200 --seed 20261219 --json` | **200/200 PASS** (**62/62** Bash catastrophes prevented, **0** escapes) |
+| **Benchmarks (`v1.0.0`)** | `python3 -I tests/bench_console.py` | **35.86 MiB/s** VT throughput · **0.259 ms** p50 PTY latency · **4.06 MiB** idle shell RSS · **4.86 MiB** GPU console binary |
 
 ## Threat model &amp; limits
 

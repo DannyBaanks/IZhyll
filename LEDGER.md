@@ -65,3 +65,29 @@ Bubblewrap isolated workers (`qwen4-35b-a3b`, `spur-glm-5-3`); added SSE `reason
 | `src/trash.zig` | Integrated (`12/12` tests) | Bounded `.izhyll-trash/` safe-trash + `undo`/`restore` + `--safe-delete`. Timed out at 480s after writing complete implementation; coordinator cleaned 2 test-only assertions (hardcoded expected SHA-256 and purge count) and verified `12/12` pass. |
 
 **Gate (`910811e`, `ReleaseSafe` `37fd0caab864`):** `135/135` Zig tests, `6/6` `cli.py`, `30/30` `shell.py`, `3/3` `izhyll_client.py`, Fuzzer Deletista `200/200 PASS` (`62/62` Bash catastrophes prevented, `0` escapes).
+
+## Waves 5–7 · IZhyll Console Core &amp; GPU Engine (`M0`–`M3` · `f93acd8`..`1bc7511` · 2026-12-20)
+
+10 parallel Codex `gpt-6-luna` (`xhigh`) workers across 3 waves, all **caged inside IZhyll's own Landlock sandbox** (`ops/codex_swarm_run.py`) — **10/10 first-try passes** after freezing self-contained contracts (`src/term/contracts.zig`, `src/ui/types.zig`):
+
+| Wave / Milestone | Modules | Outcome &amp; Audit Notes |
+|---|---|---|
+| M0 (`f93acd8`) | `docs/CONSOLE_SPEC.md`, `src/term/contracts.zig` | Frozen VT, grid, Kitty keyboard, Zero-Top-Tabs layout, and per-pane security contracts. |
+| Wave 5 / M1 (`b9b405b`) | `vt_parser.zig`, `grid.zig`, `unicode.zig`, `keyboard.zig`, `emulator.zig`, `tests/term_oracle.py` | Full VT500/xterm/DEC `?2026`/Kitty `CSI u` headless engine. Coordinator fixed empty-CSI `parseCsiParams`, CAN/SUB global abort, and `reflowPrimary` loop advancement (`165/165` Zig tests, `3/3` oracle). |
+| Wave 6 / M2 (`91dc125`) | `pty.zig`, `mux.zig`, `agent_watcher.zig`, `session.zig` | Raw Linux PTY/`epoll` mux + binary splits + live receipt/trash telemetry + `SessionManager` with dual-pane real Landlock E2E. Coordinator switched `EpollMux.wait` to stack `[64]epoll_event` and added `.ignore_unknown_fields = true` + `"op":"add"` trash manifest support (`185/185` Zig tests). |
+| Wave 7 / M3 (`1bc7511`) | `font_atlas.zig`, `gl_renderer.zig`, `window.zig`, `console_main.zig`, `tests/ui_smoke.py` | Separate `zig build console` target (SDL2 + OpenGL 3.3 Core + FreeType2 + Fontconfig + HarfBuzz). Coordinator fixed FreeType 26.6 underline scaling and SDL event drain loop; verified live OpenGL frames + Landlock receipt under `Xvfb` (`0.826s`). |
+
+## Waves 8–10 · Zero-Top-Tabs UI, Shell 1:1 Parity &amp; Desktop Integration (`M4`–`M6` · `e175912`..`a6fffb8` · 2026-12-20)
+
+10 parallel **AGY Gemini Helium High** workers across 3 waves, all **caged inside IZhyll's own Landlock sandbox** (`ops/agy_swarm_run.py`) — **10/10 first-try passes** in `43s`–`3m46s` each:
+
+| Wave / Milestone | Modules | Outcome &amp; Audit Notes |
+|---|---|---|
+| Wave 8 / M4 (`e175912`) | `src/ui/config.zig`, `chrome.zig`, `palette.zig`, `agent_hud.zig`, `tests/ui_hud_test.py` | Hot-reload `ui.json`, 5 themes (`nebius`, `midnight`, `nord`, `gruvbox`, `paper`), clickable Zero-Top-Tabs chrome, 25-action fuzzy Command Palette, live Agent HUD (`43/43` standalone tests first try). |
+| Wave 9 / M5 (`05c2259`) | `src/builtins_ext.zig`, `test_ext.zig`, `completion.zig` | `source`/`.`, `eval`, `exec`, `shift`, `read`, `printf`, `type`, `command`, `local`, `[[ ... ]]` with linear-time Thompson-NFA regex (`=~` + `BASH_REMATCH`), non-splitting `"$@"`, secret-redacting persistent history + auto-quoting completion (`56/56` standalone tests first try; `200/200` Fuzzer Deletista `0` escapes). |
+| Wave 10 / M6 (`a6fffb8`) | `ops/desktop_integration.py`, `ops/agent_profiles.json`, `tests/tui_parity.py` + OSC 52/9/777 in `console_main.zig` | GNOME `.desktop` + SVG icon + `notify-send` bridge, 7 least-privilege profiles, and `6/6` real PTY/VT parity certification (`izhyll`, `tmux`, `htop`, `codex`/`agy`/`claude`, `izhyll-console`). |
+
+## M7 · Release `v1.0.0` (2026-12-20)
+
+- Added reproducible benchmarks (`tests/bench_console.py`, hashed evidence in `evidence/console-v1/`) and Debian `.deb` packager (`ops/package_deb.py`), updated CI to run full headless OpenGL/HUD/TUI/deb gates.
+- **`v1.0.0` `ReleaseSafe -Dcpu=baseline` verified:** `izhyll` (`6.59 MiB`, `df9579a58a0e`), `izhyll-console` (`4.86 MiB`, `135a11aaca83`), `.deb` (`2.40 MiB`), `35.86 MiB/s` VT throughput, `0.259 ms` p50 PTY latency, `4.06 MiB` idle shell RSS, `226/226` Zig tests, `32/32` shell E2E, `9/9` console/HUD/TUI parity, `200/200` Fuzzer Deletista (`0` escapes).

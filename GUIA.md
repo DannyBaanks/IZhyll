@@ -114,6 +114,26 @@ python3 -I ops/izhyll_client.py --self-test
 - **Dataflow tipado (`src/dataflow.zig`)**: `df from-csv`, `to-csv`, `to-table`, `where`, `select`, `sort-by`, `group-count`, `stats` en memoria y a velocidad nativa.
 - **Perfiles, alias y traps (`src/profile.zig`)**: `alias`/`unalias` con detección de ciclos, `trap` (`EXIT`, `ERR`, señales) y `--profile .izhyll.json` con endurecimiento monotónico.
 
+## IZhyll Console (`v1.0.0`) — Terminal GPU Zero-Top-Tabs y Paridad Shell 1:1
+
+```bash
+# Compilar la consola gráfica nativa (SDL2 + OpenGL 3.3 + FreeType2 + Fontconfig + HarfBuzz)
+zig build console -Doptimize=ReleaseSafe -Dcpu=baseline -j1
+
+# Abrir la consola con tema Nebius, sidebar vertical (cero pestañas arriba) y Agent HUD
+./zig-out/bin/izhyll-console --theme nebius --hud --workspace-dev "$PWD"
+
+# Instalar lanzador .desktop e icono SVG en Ubuntu/GNOME
+python3 -I ops/desktop_integration.py --install --bin "$HOME/.local/bin/izhyll-console"
+
+# Construir paquete .deb reproducible (`izhyll` + `izhyll-console` + perfiles + .desktop)
+python3 -I ops/package_deb.py --version 1.0.0 --out dist/izhyll-console_1.0.0_amd64.deb
+```
+
+- **Atajos de `izhyll-console`**: `Ctrl+Shift+P` (Command Palette difusa), `Ctrl+Shift+A` (Agent HUD con recibos SHA-256 en vivo y botón `[Undo N]`), `Ctrl+Shift+B` (rotar barra `sidebar_left → sidebar_right → bottom → hidden` zen), `Ctrl+Shift+D`/`E` (splits vertical/horizontal), `Ctrl+Shift+T` (nuevo workspace), `Ctrl+Shift+Z` (zoom), `Ctrl+Shift+U` (`undo` safe-trash).
+- **Hot-reload**: edita `~/.config/izhyll/ui.json` (temas `midnight`/`nebius`/`nord`/`gruvbox`/`paper`, `tab_position`, fuente) y la consola recarga en vivo sin cerrar tus sesiones.
+- **Builtins diarios 1:1 (M5)**: `source`/`.`, `eval`, `exec`, `shift`, `read [-r -p -n]`, `printf`, `type`, `command`, `local` en funciones, `[[ ... ]]` con glob `==` y regex Thompson-NFA `=~` (`$BASH_REMATCH_0..N`), `"$@"` sin word-splitting, e historial persistente en `~/.local/share/izhyll/history` con redacción automática de credenciales.
+
 ## Límites conocidos
 
 - Landlock no aísla red, IPC ni metadatos de archivos; usa solo programas de confianza y mantén `/bin/bash` como shell de login.

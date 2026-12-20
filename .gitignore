@@ -4,3 +4,4 @@ zig-out/
 .izhyll-trash/
 __pycache__/
 *.pyc
+dist/

@@ -1,0 +1,35 @@
+{
+  "binaries": {
+    "izhyll": {
+      "bytes": 6907032,
+      "mib": 6.59,
+      "sha256": "df9579a58a0e2ec2ecf459da74152ee7885ad3800ea5be7d4b8546b6f1d63045"
+    },
+    "izhyll_console": {
+      "bytes": 5093096,
+      "mib": 4.86,
+      "sha256": "135a11aaca83dedaef66c537689321e5712e0f0cf0299f37c504ca1eb2ab65ee"
+    }
+  },
+  "console_xvfb_smoke": {
+    "frames": 10,
+    "ms_per_frame_swgl": 41.69,
+    "software_gl_total_ms": 416.9
+  },
+  "machine": "x86_64",
+  "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.39",
+  "pty_latency": {
+    "iterations": 50,
+    "mean_ms": 0.27,
+    "p50_ms": 0.259,
+    "p95_ms": 0.365,
+    "shell_idle_rss_mib": 4.06
+  },
+  "schema_version": 1,
+  "vt_throughput": {
+    "chunks": 5,
+    "elapsed_s": 0.2789,
+    "throughput_mib_s": 35.86,
+    "total_bytes": 10485760
+  }
+}

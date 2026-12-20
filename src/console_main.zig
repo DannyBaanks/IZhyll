@@ -661,6 +661,14 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(allocator);
     defer allocator.free(args);
 
+    for (args[1..]) |arg| {
+        if (std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "-V")) {
+            const msg = "IZhyll Console 1.0.0 (Linux, SDL2 + OpenGL 3.3 + FreeType2 + HarfBuzz, Zero-Top-Tabs)\n";
+            _ = linux.write(1, msg.ptr, msg.len);
+            return;
+        }
+    }
+
     const cli = parseArgs(args);
     const shell_bin = try resolveDefaultShell(allocator, if (args.len > 0) args[0] else "izhyll-console", cli.shell_bin);
     defer allocator.free(shell_bin);

@@ -200,7 +200,7 @@ fn session(a: std.mem.Allocator, args: []const [:0]const u8) !u8 {
             return 0;
         }
         if (eql(u8, arg, "--version")) {
-            host.write(1, "IZhyll 1.0.0-rc1 (Linux, Landlock, Provenance Policy, Bloques A-D)\n");
+            host.write(1, "IZhyll 1.0.0 (Linux, Landlock ABI 3+, Provenance Policy, Shell + Console)\n");
             return 0;
         }
         if (eql(u8, arg, "--agent")) {
