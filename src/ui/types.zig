@@ -115,13 +115,13 @@ pub const UnderlineKind = enum(u3) {
 
 /// Theme palette used to resolve ANSI 0..15, 256-color cube/grayscale, and defaults.
 pub const ThemeColors = struct {
-    bg: Rgba = Rgba.fromHex(0x0D1117),
+    bg: Rgba = Rgba.fromHex(0x0A0B0D),
     fg: Rgba = Rgba.fromHex(0xE6EDF3),
-    cursor: Rgba = Rgba.fromHex(0xE0FF4F),
-    selection_bg: Rgba = Rgba.fromHex(0x264F78),
-    divider: Rgba = Rgba.fromHex(0x30363D),
-    divider_focused: Rgba = Rgba.fromHex(0x614EFA),
-    sidebar_bg: Rgba = Rgba.fromHex(0x090D12),
+    cursor: Rgba = Rgba.fromHex(0xE6EDF3),
+    selection_bg: Rgba = Rgba.fromHex(0x22262E),
+    divider: Rgba = Rgba.fromHex(0x22262E),
+    divider_focused: Rgba = Rgba.fromHex(0x8B949E),
+    sidebar_bg: Rgba = Rgba.fromHex(0x111317),
     alert_red: Rgba = Rgba.fromHex(0xF85149),
     ok_green: Rgba = Rgba.fromHex(0x3FB950),
     warn_amber: Rgba = Rgba.fromHex(0xD29922),

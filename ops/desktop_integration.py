@@ -252,7 +252,7 @@ def install_desktop_files(
     desktop_path = applications_dir / DESKTOP_FILENAME
     icon_path = icons_dir / ICON_FILENAME
 
-    desktop_content = render_desktop_entry(resolved_bin, icon_name=ICON_NAME)
+    desktop_content = render_desktop_entry(resolved_bin, icon_name=str(icon_path))
     icon_content = render_svg_icon()
 
     _atomic_write_text(desktop_path, desktop_content, mode=0o644)

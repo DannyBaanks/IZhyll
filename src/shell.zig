@@ -21,6 +21,7 @@ const usage =
     \\  -W / --workspace-dev DIR   Allow dev work inside DIR; outside DIR stays read-only at kernel level,
     \\                             and unquoted/empty/outside-scope deletions are still denied.
     \\  --allow-write DIR          Add an extra writable root (repeatable).
+    \\  --codex | --agy | --claude Preset: workspace_dev (.) + --safe-delete + minimal agent state dirs.
     \\  --safe-delete              Route approved `rm` targets inside workspace_dev to bounded safe-trash.
     \\  --profile PATH             Load declarative `.izhyll.json` workspace policy (never weakens CLI mode).
     \\  --receipts PATH            Append SHA-256 hash-chained JSONL execution receipts (O_CLOEXEC).
@@ -205,6 +206,32 @@ fn session(a: std.mem.Allocator, args: []const [:0]const u8) !u8 {
         }
         if (eql(u8, arg, "--agent")) {
             agent_mode = true;
+            continue;
+        }
+        if (eql(u8, arg, "--codex") or eql(u8, arg, "--agy") or eql(u8, arg, "--claude")) {
+            mode = .workspace_dev;
+            cli_mode_explicit = true;
+            safe_delete = true;
+            try raw_roots.append(a, ".");
+            if (host.env("HOME")) |home| {
+                const sub_paths: []const []const u8 = if (eql(u8, arg, "--codex"))
+                    &.{"/.codex"}
+                else if (eql(u8, arg, "--agy"))
+                    &.{ "/.gemini/antigravity-cli", "/.gemini/state.json" }
+                else
+                    &.{ "/.claude", "/.claude.json" };
+                for (sub_paths) |sub| {
+                    const candidate = try std.fmt.allocPrintSentinel(a, "{s}{s}", .{ home, sub }, 0);
+                    if (c.access(candidate.ptr, c.F_OK) == 0) {
+                        try raw_roots.append(a, candidate);
+                    }
+                }
+            }
+            for ([_][:0]const u8{ "/dev/ptmx", "/dev/pts" }) |dev_path| {
+                if (c.access(dev_path.ptr, c.F_OK) == 0) {
+                    try raw_roots.append(a, dev_path);
+                }
+            }
             continue;
         }
         if (eql(u8, arg, "--safe-delete")) {

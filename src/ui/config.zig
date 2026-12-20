@@ -738,9 +738,9 @@ test "resolveTheme returns distinct palettes and falls back to midnight" {
     const paper = resolveTheme("Paper");
     const fallback = resolveTheme("does-not-exist");
 
-    try std.testing.expectEqual(types.Rgba.fromHex(0x0D1117), midnight.bg);
-    try std.testing.expectEqual(types.Rgba.fromHex(0xE0FF4F), midnight.cursor);
-    try std.testing.expectEqual(types.Rgba.fromHex(0x614EFA), midnight.divider_focused);
+    try std.testing.expectEqual(types.Rgba.fromHex(0x0A0B0D), midnight.bg);
+    try std.testing.expectEqual(types.Rgba.fromHex(0xE6EDF3), midnight.cursor);
+    try std.testing.expectEqual(types.Rgba.fromHex(0x8B949E), midnight.divider_focused);
 
     try std.testing.expectEqual(types.Rgba.fromHex(0x052B42), nebius.bg);
     try std.testing.expectEqual(types.Rgba.fromHex(0xE0FF4F), nebius.cursor);

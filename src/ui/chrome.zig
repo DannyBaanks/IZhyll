@@ -245,7 +245,7 @@ pub fn computeLayout(
                 const header_h = @min(sidebarHeaderHeight(metrics), layout.sidebar_rect.h);
                 const btn_v_pad: i32 = if (header_h >= 20) 3 else 1;
                 const btn_h = @max(1, header_h - btn_v_pad * 2);
-                const new_w = @max(42, cw * 5 + 10);
+                const new_w = @max(58, cw * 6 + 16);
                 var hdr_cursor = layout.sidebar_rect.x + layout.sidebar_rect.w - pad_x;
                 layout.new_ws_btn = placeRightBtn(
                     &hdr_cursor,

@@ -31,6 +31,7 @@ const CliOverrides = struct {
     tab_position: ?ui_config.TabPosition = null,
     hud_open: ?bool = null,
     palette_open: bool = false,
+    agent_preset: ?[]const u8 = null,
     smoke_frames: ?u32 = null,
 };
 
@@ -169,6 +170,12 @@ fn parseArgs(args: []const [:0]const u8) CliOverrides {
         } else if (std.mem.eql(u8, arg, "--sidebar") and i + 1 < args.len) {
             i += 1;
             if (std.mem.eql(u8, args[i], "left")) cfg.tab_position = .sidebar_left else if (std.mem.eql(u8, args[i], "right")) cfg.tab_position = .sidebar_right else if (std.mem.eql(u8, args[i], "bottom")) cfg.tab_position = .bottom else if (std.mem.eql(u8, args[i], "hidden")) cfg.tab_position = .hidden;
+        } else if (std.mem.eql(u8, arg, "--codex") or std.mem.eql(u8, arg, "--agy") or std.mem.eql(u8, arg, "--claude")) {
+            cfg.agent_preset = arg;
+            cfg.security.mode = .workspace_dev;
+            cfg.security.safe_delete = true;
+            if (cfg.security.workspace_root.len == 0) cfg.security.workspace_root = ".";
+            cfg.security.agent_kind = if (std.mem.eql(u8, arg, "--codex")) .codex else if (std.mem.eql(u8, arg, "--agy")) .agy else .claude;
         } else if (std.mem.eql(u8, arg, "--hud")) {
             cfg.hud_open = true;
         } else if (std.mem.eql(u8, arg, "--palette")) {
@@ -426,23 +433,29 @@ fn executePaletteAction(
         .theme_paper => ui.theme = ui_config.resolveTheme("paper"),
         .spawn_codex_caged => {
             var sec = base_security;
+            sec.mode = .workspace_dev;
+            sec.safe_delete = true;
             sec.agent_kind = .codex;
-            const argv = spawnCommandArgv(allocator, shell_bin, sec, "codex") catch return;
-            defer allocator.free(argv);
+            if (sec.workspace_root.len == 0) sec.workspace_root = ".";
+            const argv: []const []const u8 = &.{ shell_bin, "--codex", "-c", "codex" };
             _ = mgr.spawnWorkspace("Codex", sec, .{ .argv = argv, .cols = init_cols, .rows = init_rows }) catch {};
         },
         .spawn_agy_caged => {
             var sec = base_security;
+            sec.mode = .workspace_dev;
+            sec.safe_delete = true;
             sec.agent_kind = .agy;
-            const argv = spawnCommandArgv(allocator, shell_bin, sec, "agy") catch return;
-            defer allocator.free(argv);
+            if (sec.workspace_root.len == 0) sec.workspace_root = ".";
+            const argv: []const []const u8 = &.{ shell_bin, "--agy", "-c", "agy" };
             _ = mgr.spawnWorkspace("AGY", sec, .{ .argv = argv, .cols = init_cols, .rows = init_rows }) catch {};
         },
         .spawn_claude_caged => {
             var sec = base_security;
+            sec.mode = .workspace_dev;
+            sec.safe_delete = true;
             sec.agent_kind = .claude;
-            const argv = spawnCommandArgv(allocator, shell_bin, sec, "claude") catch return;
-            defer allocator.free(argv);
+            if (sec.workspace_root.len == 0) sec.workspace_root = ".";
+            const argv: []const []const u8 = &.{ shell_bin, "--claude", "-c", "claude" };
             _ = mgr.spawnWorkspace("Claude", sec, .{ .argv = argv, .cols = init_cols, .rows = init_rows }) catch {};
         },
         .spawn_shell_ro => {
@@ -722,7 +735,12 @@ pub fn main(init: std.process.Init) !void {
     const init_cols: u16 = @intCast(@max(20, @divTrunc(init_layout.content_rect.w, @max(1, @as(i32, metrics.width_px)))));
     const init_rows: u16 = @intCast(@max(6, @divTrunc(init_layout.content_rect.h, @max(1, @as(i32, metrics.height_px)))));
 
-    const init_argv = try spawnCommandArgv(allocator, shell_bin, cli.security, cli.command);
+    const init_argv = if (cli.agent_preset) |preset| blk: {
+        if (cli.command) |cmd| {
+            break :blk try allocator.dupe([]const u8, &.{ shell_bin, preset, "-c", cmd });
+        }
+        break :blk try allocator.dupe([]const u8, &.{ shell_bin, preset });
+    } else try spawnCommandArgv(allocator, shell_bin, cli.security, cli.command);
     defer allocator.free(init_argv);
 
     var mgr = try term_session.SessionManager.init(

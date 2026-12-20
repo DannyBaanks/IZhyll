@@ -85,8 +85,10 @@ pub fn apply(config: Config) Error!void {
     defer _ = linux.close(ruleset_fd);
 
     switch (config.mode) {
-        // No rules at all: every handled right is denied everywhere.
-        .readonly => {},
+        // Every handled right is denied everywhere except optional /dev/null sink.
+        .readonly => {
+            if (config.allow_dev_null) try addPathRule(ruleset_fd, "/dev/null", WRITE_FILE | TRUNCATE);
+        },
         .workspace_safe => {
             for (config.write_roots) |root| try addPathRule(ruleset_fd, root, safe_access);
             if (config.allow_dev_null) try addPathRule(ruleset_fd, "/dev/null", WRITE_FILE | TRUNCATE);
