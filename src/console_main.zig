@@ -1,5 +1,7 @@
 //! IZhyll Console — native Linux GPU-accelerated terminal emulator (SDL2 + OpenGL 3.3 +
-//! FreeType2 + Fontconfig + HarfBuzz) with Zero-Top-Tabs layout and per-pane Landlock.
+//! FreeType2 + Fontconfig + HarfBuzz) with customizable Zero-Top-Tabs UI (`M4`),
+//! Fuzzy Command Palette (`Ctrl+Shift+P`), live Agent HUD (`Ctrl+Shift+A`), and
+//! per-pane Linux Landlock isolation.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -13,17 +15,34 @@ const ui_types = @import("ui/types.zig");
 const font_atlas = @import("ui/font_atlas.zig");
 const gl_renderer = @import("ui/gl_renderer.zig");
 const window_mod = @import("ui/window.zig");
+const ui_config = @import("ui/config.zig");
+const ui_chrome = @import("ui/chrome.zig");
+const ui_palette = @import("ui/palette.zig");
+const ui_hud = @import("ui/agent_hud.zig");
 
-const CliConfig = struct {
+const CliOverrides = struct {
     security: term_contracts.PaneSecurityProfile = .{},
     shell_bin: ?[]const u8 = null,
     command: ?[]const u8 = null,
-    font_family: []const u8 = "DejaVu Sans Mono",
-    font_size_pt: u16 = 12,
-    tab_position: term_contracts.TabPosition = .sidebar_left,
-    sidebar_width_px: u16 = 210,
-    status_bar_px: u16 = 26,
+    config_path: ?[]const u8 = null,
+    font_family: ?[]const u8 = null,
+    font_size_pt: ?u16 = null,
+    theme_name: ?[]const u8 = null,
+    tab_position: ?ui_config.TabPosition = null,
+    hud_open: ?bool = null,
+    palette_open: bool = false,
     smoke_frames: ?u32 = null,
+};
+
+const RuntimeUi = struct {
+    tab_position: ui_chrome.TabPosition = .sidebar_left,
+    sidebar_width_px: u16 = 220,
+    status_bar_bottom: bool = true,
+    hud_open: bool = false,
+    hud_width_px: u16 = 320,
+    theme: ui_types.ThemeColors = .{},
+    last_hud_pane_id: u32 = 0,
+    last_config_poll_ms: i64 = 0,
 };
 
 fn monotonicMs() i64 {
@@ -32,8 +51,44 @@ fn monotonicMs() i64 {
     return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
 }
 
-fn parseArgs(args: []const [:0]const u8) CliConfig {
-    var cfg = CliConfig{};
+fn mapTabPos(pos: ui_config.TabPosition) ui_chrome.TabPosition {
+    return switch (pos) {
+        .sidebar_left => .sidebar_left,
+        .sidebar_right => .sidebar_right,
+        .bottom => .bottom,
+        .hidden => .hidden,
+    };
+}
+
+fn layoutName(pos: ui_chrome.TabPosition) []const u8 {
+    return switch (pos) {
+        .sidebar_left => "LEFT",
+        .sidebar_right => "RIGHT",
+        .bottom => "BOTTOM",
+        .hidden => "ZEN",
+    };
+}
+
+fn modeTag(mode: term_contracts.SecurityMode) []const u8 {
+    return switch (mode) {
+        .readonly => "RO",
+        .workspace_safe => "SAFE",
+        .workspace_dev => "DEV",
+    };
+}
+
+fn activityTag(act: term_watcher.AgentActivity) []const u8 {
+    return switch (act) {
+        .idle => "idle",
+        .working => "working",
+        .waiting_input => "waiting",
+        .policy_denied => "denied",
+        .exited => "exited",
+    };
+}
+
+fn parseArgs(args: []const [:0]const u8) CliOverrides {
+    var cfg = CliOverrides{};
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -58,21 +113,52 @@ fn parseArgs(args: []const [:0]const u8) CliConfig {
         } else if (std.mem.eql(u8, arg, "-c") and i + 1 < args.len) {
             i += 1;
             cfg.command = args[i];
+        } else if (std.mem.eql(u8, arg, "--config") and i + 1 < args.len) {
+            i += 1;
+            cfg.config_path = args[i];
         } else if (std.mem.eql(u8, arg, "--font") and i + 1 < args.len) {
             i += 1;
             cfg.font_family = args[i];
         } else if (std.mem.eql(u8, arg, "--font-size") and i + 1 < args.len) {
             i += 1;
             cfg.font_size_pt = std.fmt.parseInt(u16, args[i], 10) catch 12;
+        } else if (std.mem.eql(u8, arg, "--theme") and i + 1 < args.len) {
+            i += 1;
+            cfg.theme_name = args[i];
         } else if (std.mem.eql(u8, arg, "--sidebar") and i + 1 < args.len) {
             i += 1;
             if (std.mem.eql(u8, args[i], "left")) cfg.tab_position = .sidebar_left else if (std.mem.eql(u8, args[i], "right")) cfg.tab_position = .sidebar_right else if (std.mem.eql(u8, args[i], "bottom")) cfg.tab_position = .bottom else if (std.mem.eql(u8, args[i], "hidden")) cfg.tab_position = .hidden;
+        } else if (std.mem.eql(u8, arg, "--hud")) {
+            cfg.hud_open = true;
+        } else if (std.mem.eql(u8, arg, "--palette")) {
+            cfg.palette_open = true;
         } else if (std.mem.eql(u8, arg, "--smoke-frames") and i + 1 < args.len) {
             i += 1;
             cfg.smoke_frames = std.fmt.parseInt(u32, args[i], 10) catch 5;
         }
     }
     return cfg;
+}
+
+fn readEnvHome(allocator: std.mem.Allocator) ?[]u8 {
+    const open_rc = linux.open("/proc/self/environ", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(open_rc) != .SUCCESS) return null;
+    const fd: i32 = @intCast(open_rc);
+    defer _ = linux.close(fd);
+    var buf: [16384]u8 = undefined;
+    var total: usize = 0;
+    while (total < buf.len) {
+        const rc = linux.read(fd, buf[total..].ptr, buf.len - total);
+        if (linux.errno(rc) != .SUCCESS or rc == 0) break;
+        total += rc;
+    }
+    var it = std.mem.splitScalar(u8, buf[0..total], 0);
+    while (it.next()) |entry| {
+        if (std.mem.startsWith(u8, entry, "HOME=")) {
+            return allocator.dupe(u8, entry["HOME=".len..]) catch null;
+        }
+    }
+    return null;
 }
 
 fn resolveDefaultShell(allocator: std.mem.Allocator, exe_path: []const u8, override: ?[]const u8) ![]const u8 {
@@ -85,6 +171,14 @@ fn resolveDefaultShell(allocator: std.mem.Allocator, exe_path: []const u8, overr
         allocator.free(sibling);
     }
     return allocator.dupe(u8, "izhyll");
+}
+
+fn applyConfigToRuntime(ui: *RuntimeUi, cfg: *const ui_config.UiConfig) void {
+    ui.tab_position = mapTabPos(cfg.tab_position);
+    ui.sidebar_width_px = cfg.sidebar_width_px;
+    ui.status_bar_bottom = cfg.status_bar_bottom;
+    ui.hud_open = cfg.agent_hud_open;
+    ui.theme = ui_config.resolveTheme(cfg.theme_name);
 }
 
 fn resolveTermColor(color: term_contracts.Color, default_rgba: ui_types.Rgba, theme: *const ui_types.ThemeColors) ui_types.Rgba {
@@ -135,37 +229,235 @@ fn drawTextRun(
     max_width_px: i32,
     text: []const u8,
     color: ui_types.Rgba,
+    bold: bool,
 ) !void {
+    if (max_width_px <= 0 or text.len == 0) return;
     var x = start_x;
     var view = std.unicode.Utf8View.initUnchecked(text);
     var it = view.iterator();
     while (it.nextCodepoint()) |cp| {
         if (x + @as(i32, metrics.width_px) > start_x + max_width_px) break;
         if (cp != ' ') {
-            const glyph = atlas.getOrRasterizeCodepoint(cp, false) catch continue;
+            const glyph = atlas.getOrRasterizeCodepoint(cp, bold) catch continue;
             try batch.pushGlyph(allocator, x, start_y, metrics, glyph, atlas.atlas_width, atlas.atlas_height, color);
         }
         x += @as(i32, metrics.width_px);
     }
 }
 
-fn computeContentRect(win_w: i32, win_h: i32, cfg: *const CliConfig) ui_types.RectPx {
-    const sb_w: i32 = switch (cfg.tab_position) {
-        .sidebar_left, .sidebar_right => @min(@as(i32, cfg.sidebar_width_px), @divTrunc(win_w, 3)),
-        .bottom, .hidden => 0,
-    };
-    const bot_h: i32 = switch (cfg.tab_position) {
-        .hidden => 0,
-        .bottom => @as(i32, cfg.status_bar_px) * 2,
-        .sidebar_left, .sidebar_right => @as(i32, cfg.status_bar_px),
-    };
-    const x: i32 = if (cfg.tab_position == .sidebar_left) sb_w else 0;
-    return .{
-        .x = x,
+fn collectWorkspaceItems(allocator: std.mem.Allocator, mgr: *term_session.SessionManager) ![]ui_chrome.WorkspaceItem {
+    const summaries = try mgr.mux.listWorkspaces(allocator);
+    defer allocator.free(summaries);
+
+    const items = try allocator.alloc(ui_chrome.WorkspaceItem, summaries.len);
+    for (summaries, 0..) |ws, idx| {
+        var act: []const u8 = "idle";
+        var rss: u64 = 0;
+        var denied: u64 = 0;
+        var trash: u32 = 0;
+        if (ws.active) {
+            if (mgr.paneById(mgr.mux.activePaneId())) |fp| {
+                act = activityTag(fp.telemetry.activity);
+                rss = fp.telemetry.rss_kib / 1024;
+                denied = fp.telemetry.denied_count;
+                trash = fp.telemetry.trash_count;
+            }
+        }
+        items[idx] = .{
+            .id = ws.id,
+            .name = ws.name,
+            .pane_count = ws.pane_count,
+            .active = ws.active,
+            .has_alert = ws.has_alert,
+            .mode_tag = modeTag(ws.focused_mode),
+            .activity_tag = act,
+            .rss_mib = rss,
+            .denied_count = denied,
+            .trash_count = trash,
+        };
+    }
+    return items;
+}
+
+fn collectPaneCards(allocator: std.mem.Allocator, mgr: *term_session.SessionManager) ![]ui_hud.PaneCard {
+    const focused_id = mgr.mux.activePaneId();
+    const cards = try allocator.alloc(ui_hud.PaneCard, mgr.panes.items.len);
+    for (mgr.panes.items, 0..) |*pane, idx| {
+        const meta = mgr.mux.paneMeta(pane.id);
+        cards[idx] = .{
+            .pane_id = pane.id,
+            .title = if (meta) |m| m.title else "Terminal",
+            .mode_tag = if (meta) |m| modeTag(m.security.mode) else "RO",
+            .activity_tag = activityTag(pane.telemetry.activity),
+            .rss_mib = pane.telemetry.rss_kib / 1024,
+            .ok_count = pane.telemetry.total_receipts -| pane.telemetry.denied_count,
+            .denied_count = pane.telemetry.denied_count,
+            .trash_count = pane.telemetry.trash_count,
+            .focused = pane.id == focused_id,
+            .has_alert = if (meta) |m| m.unread_alert else false,
+        };
+    }
+    return cards;
+}
+
+fn syncPaneSizesForLayout(
+    mgr: *term_session.SessionManager,
+    layout: *const ui_chrome.ChromeLayout,
+    metrics: ui_types.CellMetrics,
+) !void {
+    const cell_w: i32 = @max(1, @as(i32, metrics.width_px));
+    const cell_h: i32 = @max(1, @as(i32, metrics.height_px));
+    const cell_vp = term_mux.Rect{
+        .x = 0,
         .y = 0,
-        .w = @max(64, win_w - sb_w),
-        .h = @max(32, win_h - bot_h),
+        .w = @intCast(@max(2, @divTrunc(layout.content_rect.w, cell_w))),
+        .h = @intCast(@max(1, @divTrunc(layout.content_rect.h, cell_h))),
     };
+    try mgr.syncLayoutSizes(cell_vp, 1);
+}
+
+fn spawnCommandArgv(
+    allocator: std.mem.Allocator,
+    shell_bin: []const u8,
+    security: term_contracts.PaneSecurityProfile,
+    command: ?[]const u8,
+) ![]const []const u8 {
+    if (std.mem.endsWith(u8, shell_bin, "izhyll")) {
+        return term_session.buildIzhyllArgv(allocator, shell_bin, security, command);
+    }
+    if (command) |cmd| {
+        return allocator.dupe([]const u8, &.{ shell_bin, "-c", cmd });
+    }
+    return allocator.dupe([]const u8, &.{shell_bin});
+}
+
+fn executePaletteAction(
+    allocator: std.mem.Allocator,
+    action: ui_palette.PaletteAction,
+    mgr: *term_session.SessionManager,
+    ui: *RuntimeUi,
+    watcher: *ui_config.ConfigWatcher,
+    shell_bin: []const u8,
+    base_security: term_contracts.PaneSecurityProfile,
+    init_cols: u16,
+    init_rows: u16,
+    win_w: i32,
+    win_h: i32,
+    metrics: ui_types.CellMetrics,
+) void {
+    switch (action) {
+        .new_workspace => {
+            const argv = spawnCommandArgv(allocator, shell_bin, base_security, null) catch return;
+            defer allocator.free(argv);
+            _ = mgr.spawnWorkspace("Workspace", base_security, .{ .argv = argv, .cols = init_cols, .rows = init_rows }) catch {};
+        },
+        .split_vertical => {
+            const argv = spawnCommandArgv(allocator, shell_bin, base_security, null) catch return;
+            defer allocator.free(argv);
+            _ = mgr.spawnSplit(.vertical, 0.5, base_security, .{ .argv = argv, .cols = init_cols, .rows = init_rows }) catch {};
+        },
+        .split_horizontal => {
+            const argv = spawnCommandArgv(allocator, shell_bin, base_security, null) catch return;
+            defer allocator.free(argv);
+            _ = mgr.spawnSplit(.horizontal, 0.5, base_security, .{ .argv = argv, .cols = init_cols, .rows = init_rows }) catch {};
+        },
+        .close_pane => {
+            _ = mgr.closePane(mgr.mux.activePaneId()) catch {};
+        },
+        .toggle_zoom => mgr.mux.toggleZoom(),
+        .cycle_sidebar => {
+            ui.tab_position = switch (ui.tab_position) {
+                .sidebar_left => .sidebar_right,
+                .sidebar_right => .bottom,
+                .bottom => .hidden,
+                .hidden => .sidebar_left,
+            };
+        },
+        .set_sidebar_left => ui.tab_position = .sidebar_left,
+        .set_sidebar_right => ui.tab_position = .sidebar_right,
+        .set_sidebar_bottom => ui.tab_position = .bottom,
+        .set_zen_mode => ui.tab_position = if (ui.tab_position == .hidden) .sidebar_left else .hidden,
+        .toggle_agent_hud => ui.hud_open = !ui.hud_open,
+        .theme_midnight => ui.theme = ui_config.resolveTheme("midnight"),
+        .theme_nebius => ui.theme = ui_config.resolveTheme("nebius"),
+        .theme_nord => ui.theme = ui_config.resolveTheme("nord"),
+        .theme_gruvbox => ui.theme = ui_config.resolveTheme("gruvbox"),
+        .theme_paper => ui.theme = ui_config.resolveTheme("paper"),
+        .spawn_codex_caged => {
+            var sec = base_security;
+            sec.agent_kind = .codex;
+            const argv = spawnCommandArgv(allocator, shell_bin, sec, "codex") catch return;
+            defer allocator.free(argv);
+            _ = mgr.spawnWorkspace("Codex", sec, .{ .argv = argv, .cols = init_cols, .rows = init_rows }) catch {};
+        },
+        .spawn_agy_caged => {
+            var sec = base_security;
+            sec.agent_kind = .agy;
+            const argv = spawnCommandArgv(allocator, shell_bin, sec, "agy") catch return;
+            defer allocator.free(argv);
+            _ = mgr.spawnWorkspace("AGY", sec, .{ .argv = argv, .cols = init_cols, .rows = init_rows }) catch {};
+        },
+        .spawn_claude_caged => {
+            var sec = base_security;
+            sec.agent_kind = .claude;
+            const argv = spawnCommandArgv(allocator, shell_bin, sec, "claude") catch return;
+            defer allocator.free(argv);
+            _ = mgr.spawnWorkspace("Claude", sec, .{ .argv = argv, .cols = init_cols, .rows = init_rows }) catch {};
+        },
+        .spawn_shell_ro => {
+            var sec = base_security;
+            sec.mode = .readonly;
+            sec.safe_delete = false;
+            const argv = spawnCommandArgv(allocator, shell_bin, sec, null) catch return;
+            defer allocator.free(argv);
+            _ = mgr.spawnWorkspace("Shell RO", sec, .{ .argv = argv, .cols = init_cols, .rows = init_rows }) catch {};
+        },
+        .spawn_shell_dev => {
+            var sec = base_security;
+            sec.mode = .workspace_dev;
+            sec.safe_delete = true;
+            if (sec.workspace_root.len == 0) sec.workspace_root = ".";
+            const argv = spawnCommandArgv(allocator, shell_bin, sec, null) catch return;
+            defer allocator.free(argv);
+            _ = mgr.spawnWorkspace("Shell Dev", sec, .{ .argv = argv, .cols = init_cols, .rows = init_rows }) catch {};
+        },
+        .undo_safe_trash => {
+            mgr.sendInput(mgr.mux.activePaneId(), "undo\n") catch {};
+        },
+        .reload_config => {
+            _ = watcher.pollReload();
+            applyConfigToRuntime(ui, &watcher.config);
+        },
+        .copy_selection => {
+            if (mgr.paneById(mgr.mux.activePaneId())) |fpane| {
+                const vp = fpane.emu.dumpViewportUtf8(allocator) catch return;
+                defer allocator.free(vp);
+                window_mod.setClipboardText(allocator, vp) catch {};
+            }
+        },
+        .paste_clipboard => {
+            if (window_mod.getClipboardText(allocator) catch null) |clip| {
+                defer allocator.free(clip);
+                if (mgr.paneById(mgr.mux.activePaneId())) |fpane| {
+                    const pasted = term_keyboard.encodePaste(allocator, clip, fpane.emu.modes) catch return;
+                    defer allocator.free(pasted);
+                    mgr.sendInput(fpane.id, pasted) catch {};
+                }
+            }
+        },
+    }
+
+    const layout = ui_chrome.computeLayout(
+        win_w,
+        win_h,
+        ui.tab_position,
+        ui.sidebar_width_px,
+        ui.status_bar_bottom,
+        ui.hud_open,
+        ui.hud_width_px,
+        metrics,
+    );
+    syncPaneSizesForLayout(mgr, &layout, metrics) catch {};
 }
 
 fn buildFrameBatch(
@@ -174,47 +466,28 @@ fn buildFrameBatch(
     mgr: *term_session.SessionManager,
     atlas: *font_atlas.FontAtlas,
     metrics: ui_types.CellMetrics,
-    theme: *const ui_types.ThemeColors,
+    ui: *const RuntimeUi,
+    palette_state: *const ui_palette.PaletteState,
+    hud_state: *ui_hud.HudState,
     win_w: i32,
     win_h: i32,
-    cfg: *const CliConfig,
 ) !void {
     batch.clear();
-    const content = computeContentRect(win_w, win_h, cfg);
+    const layout = ui_chrome.computeLayout(
+        win_w,
+        win_h,
+        ui.tab_position,
+        ui.sidebar_width_px,
+        ui.status_bar_bottom,
+        ui.hud_open,
+        ui.hud_width_px,
+        metrics,
+    );
     const cell_w: i32 = @max(1, @as(i32, metrics.width_px));
     const cell_h: i32 = @max(1, @as(i32, metrics.height_px));
+    const content = layout.content_rect;
 
-    // 1. Zero-Top-Tabs Chrome: Vertical Sidebar (left/right) + Bottom Status Rail
-    if (cfg.tab_position == .sidebar_left or cfg.tab_position == .sidebar_right) {
-        const sb_w: i32 = @min(@as(i32, cfg.sidebar_width_px), @divTrunc(win_w, 3));
-        const sb_x: i32 = if (cfg.tab_position == .sidebar_left) 0 else win_w - sb_w;
-        try batch.pushSolid(allocator, .{ .x = sb_x, .y = 0, .w = sb_w, .h = win_h }, theme.sidebar_bg);
-        const sep_x = if (cfg.tab_position == .sidebar_left) sb_w - 1 else sb_x;
-        try batch.pushSolid(allocator, .{ .x = sep_x, .y = 0, .w = 1, .h = win_h }, theme.divider);
-
-        try drawTextRun(allocator, batch, atlas, metrics, sb_x + 10, 10, sb_w - 20, "IZHYLL CONSOLE", theme.cursor);
-
-        const summaries = try mgr.mux.listWorkspaces(allocator);
-        defer allocator.free(summaries);
-        var item_y: i32 = 16 + cell_h + 10;
-        for (summaries) |ws| {
-            const row_h = cell_h + 10;
-            if (ws.active) {
-                try batch.pushSolid(allocator, .{ .x = sb_x + 6, .y = item_y, .w = sb_w - 12, .h = row_h }, theme.selection_bg);
-                try batch.pushSolid(allocator, .{ .x = sb_x + 6, .y = item_y, .w = 3, .h = row_h }, theme.divider_focused);
-            }
-            const dot_color = if (ws.has_alert) theme.alert_red else switch (ws.focused_mode) {
-                .readonly => theme.ok_green,
-                .workspace_safe => theme.warn_amber,
-                .workspace_dev => theme.divider_focused,
-            };
-            try batch.pushSolid(allocator, .{ .x = sb_x + 14, .y = item_y + @divTrunc(row_h - 8, 2), .w = 8, .h = 8 }, dot_color);
-            try drawTextRun(allocator, batch, atlas, metrics, sb_x + 28, item_y + 5, sb_w - 36, ws.name, theme.fg);
-            item_y += row_h + 4;
-        }
-    }
-
-    // 2. Render visible split panes in content rect
+    // 1. Render visible split panes in content_rect
     const viewport_cells = term_mux.Rect{
         .x = 0,
         .y = 0,
@@ -224,26 +497,26 @@ fn buildFrameBatch(
     const layouts = try mgr.mux.computeLayout(viewport_cells, 1, allocator);
     defer allocator.free(layouts);
 
-    for (layouts) |layout| {
-        const pane = mgr.paneById(layout.pane_id) orelse continue;
+    for (layouts) |pane_layout| {
+        const pane = mgr.paneById(pane_layout.pane_id) orelse continue;
         const px_rect = ui_types.RectPx{
-            .x = content.x + @as(i32, layout.rect.x) * cell_w,
-            .y = content.y + @as(i32, layout.rect.y) * cell_h,
-            .w = @as(i32, layout.rect.w) * cell_w,
-            .h = @as(i32, layout.rect.h) * cell_h,
+            .x = content.x + @as(i32, pane_layout.rect.x) * cell_w,
+            .y = content.y + @as(i32, pane_layout.rect.y) * cell_h,
+            .w = @as(i32, pane_layout.rect.w) * cell_w,
+            .h = @as(i32, pane_layout.rect.h) * cell_h,
         };
 
-        const border_col = if (mgr.mux.paneMeta(layout.pane_id)) |meta|
-            (if (meta.unread_alert) theme.alert_red else if (layout.focused) theme.divider_focused else theme.divider)
+        const border_col = if (mgr.mux.paneMeta(pane_layout.pane_id)) |meta|
+            (if (meta.unread_alert) ui.theme.alert_red else if (pane_layout.focused) ui.theme.divider_focused else ui.theme.divider)
         else
-            theme.divider;
-        if (layouts.len > 1 or layout.focused) {
-            try batch.pushSplitBorder(allocator, px_rect, if (layout.focused) 2 else 1, border_col);
+            ui.theme.divider;
+        if (layouts.len > 1 or pane_layout.focused) {
+            try batch.pushSplitBorder(allocator, px_rect, if (pane_layout.focused) 2 else 1, border_col);
         }
 
         const grid = &pane.emu.grid;
-        const rows = @min(grid.rows, layout.rect.h);
-        const cols = @min(grid.cols, layout.rect.w);
+        const rows = @min(grid.rows, pane_layout.rect.h);
+        const cols = @min(grid.cols, pane_layout.rect.w);
 
         for (0..rows) |r| {
             const cy = px_rect.y + @as(i32, @intCast(r)) * cell_h;
@@ -251,17 +524,15 @@ fn buildFrameBatch(
                 const cell = grid.cellAt(@intCast(r), @intCast(c));
                 if (cell.style.flags.wide_trail) continue;
                 const cx = px_rect.x + @as(i32, @intCast(c)) * cell_w;
-                var fg = resolveTermColor(cell.style.fg, theme.fg, theme);
-                var bg = resolveTermColor(cell.style.bg, theme.bg, theme);
+                var fg = resolveTermColor(cell.style.fg, ui.theme.fg, &ui.theme);
+                var bg = resolveTermColor(cell.style.bg, ui.theme.bg, &ui.theme);
                 if (cell.style.flags.inverse) {
                     const tmp = fg;
                     fg = bg;
                     bg = tmp;
                 }
-                if (cell.style.flags.dim) {
-                    fg = fg.withAlpha(165);
-                }
-                if (bg.r != theme.bg.r or bg.g != theme.bg.g or bg.b != theme.bg.b) {
+                if (cell.style.flags.dim) fg = fg.withAlpha(165);
+                if (bg.r != ui.theme.bg.r or bg.g != ui.theme.bg.g or bg.b != ui.theme.bg.b) {
                     const span: i32 = if (cell.style.flags.wide_lead) 2 else 1;
                     try batch.pushSolid(allocator, .{ .x = cx, .y = cy, .w = cell_w * span, .h = cell_h }, bg);
                 }
@@ -273,7 +544,7 @@ fn buildFrameBatch(
                     }
                 }
                 if (cell.style.flags.underline != .none) {
-                    const ul_col = resolveTermColor(cell.style.underline_color, fg, theme);
+                    const ul_col = resolveTermColor(cell.style.underline_color, fg, &ui.theme);
                     const ul_kind: ui_types.UnderlineKind = @enumFromInt(@intFromEnum(cell.style.flags.underline));
                     try batch.pushUnderline(allocator, cx, cy, 1, metrics, ul_kind, ul_col);
                 }
@@ -291,25 +562,55 @@ fn buildFrameBatch(
                 .underline_blink, .underline_steady => .underline,
                 .bar_blink, .bar_steady => .bar,
             };
-            const cur_col = if (layout.focused) theme.cursor.withAlpha(190) else theme.divider.withAlpha(140);
+            const cur_col = if (pane_layout.focused) ui.theme.cursor.withAlpha(190) else ui.theme.divider.withAlpha(140);
             try batch.pushCursor(allocator, cur_x, cur_y, metrics, shape, cur_col);
         }
     }
 
-    // 3. Bottom Status Rail (always bottom, never top tabs)
-    if (cfg.tab_position != .hidden) {
-        const bar_h: i32 = @as(i32, cfg.status_bar_px);
-        const bar_y = win_h - bar_h;
-        try batch.pushSolid(allocator, .{ .x = content.x, .y = bar_y, .w = content.w, .h = bar_h }, theme.sidebar_bg);
-        try batch.pushSolid(allocator, .{ .x = content.x, .y = bar_y, .w = content.w, .h = 1 }, theme.divider);
-        const focused_id = mgr.mux.activePaneId();
-        if (mgr.paneById(focused_id)) |fpane| {
-            if (mgr.mux.paneMeta(focused_id)) |meta| {
-                const status = try term_watcher.formatStatusLine(allocator, meta.security, &fpane.telemetry);
-                defer allocator.free(status);
-                const status_col = if (meta.unread_alert) theme.alert_red else theme.fg;
-                try drawTextRun(allocator, batch, atlas, metrics, content.x + 10, bar_y + 4, content.w - 20, status, status_col);
-            }
+    // 2. Zero-Top-Tabs Chrome (vertical sidebar / bottom rail / bottom status bar)
+    const ws_items = try collectWorkspaceItems(allocator, mgr);
+    defer allocator.free(ws_items);
+    const focused_id = mgr.mux.activePaneId();
+    const fpane = mgr.paneById(focused_id);
+    const fmeta = mgr.mux.paneMeta(focused_id);
+    const status = ui_chrome.StatusBarInfo{
+        .mode_tag = if (fmeta) |m| modeTag(m.security.mode) else "RO",
+        .cwd_short = if (fmeta) |m| (if (m.security.workspace_root.len > 0) m.security.workspace_root else ".") else ".",
+        .git_branch = "",
+        .rss_mib = if (fpane) |p| p.telemetry.rss_kib / 1024 else 0,
+        .ok_count = if (fpane) |p| p.telemetry.total_receipts -| p.telemetry.denied_count else 0,
+        .denied_count = if (fpane) |p| p.telemetry.denied_count else 0,
+        .trash_count = if (fpane) |p| p.telemetry.trash_count else 0,
+        .has_alert = if (fmeta) |m| m.unread_alert else false,
+        .hud_open = ui.hud_open,
+        .layout_name = layoutName(ui.tab_position),
+    };
+    var chrome_texts: std.ArrayList(ui_chrome.ChromeText) = .empty;
+    defer ui_chrome.freeTexts(allocator, &chrome_texts);
+    try ui_chrome.emitChrome(allocator, batch, &chrome_texts, &layout, ws_items, status, &ui.theme, metrics);
+    for (chrome_texts.items) |t| {
+        try drawTextRun(allocator, batch, atlas, metrics, t.x, t.y, t.max_w, t.text, t.color, t.bold);
+    }
+
+    // 3. Agent Telemetry & SHA-256 Receipt HUD Drawer
+    if (ui.hud_open and layout.hud_rect.w > 0 and layout.hud_rect.h > 0) {
+        const cards = try collectPaneCards(allocator, mgr);
+        defer allocator.free(cards);
+        var hud_texts: std.ArrayList(ui_hud.HudText) = .empty;
+        defer ui_hud.HudText.freeTexts(allocator, &hud_texts);
+        try ui_hud.emitDrawer(allocator, batch, &hud_texts, layout.hud_rect, cards, hud_state, &ui.theme, metrics);
+        for (hud_texts.items) |t| {
+            try drawTextRun(allocator, batch, atlas, metrics, t.x, t.y, t.max_w, t.text, t.color, t.bold);
+        }
+    }
+
+    // 4. Fuzzy Command Palette Overlay (`Ctrl+Shift+P`)
+    if (palette_state.open) {
+        var pal_texts: std.ArrayList(ui_palette.OverlayText) = .empty;
+        defer ui_palette.freeTexts(allocator, &pal_texts);
+        try ui_palette.emitOverlay(allocator, batch, &pal_texts, palette_state, win_w, win_h, &ui.theme, metrics);
+        for (pal_texts.items) |t| {
+            try drawTextRun(allocator, batch, atlas, metrics, t.x, t.y, t.max_w, t.text, t.color, t.bold);
         }
     }
 }
@@ -319,15 +620,32 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(allocator);
     defer allocator.free(args);
 
-    var cfg = parseArgs(args);
-    const shell_bin = try resolveDefaultShell(allocator, if (args.len > 0) args[0] else "izhyll-console", cfg.shell_bin);
+    const cli = parseArgs(args);
+    const shell_bin = try resolveDefaultShell(allocator, if (args.len > 0) args[0] else "izhyll-console", cli.shell_bin);
     defer allocator.free(shell_bin);
+
+    const cfg_path = if (cli.config_path) |p|
+        try allocator.dupe(u8, p)
+    else if (readEnvHome(allocator)) |home| blk: {
+        defer allocator.free(home);
+        break :blk try ui_config.ConfigWatcher.defaultConfigPath(allocator, home);
+    } else try allocator.dupe(u8, ".izhyll-ui.json");
+    defer allocator.free(cfg_path);
+
+    var cfg_watcher = try ui_config.ConfigWatcher.init(allocator, cfg_path);
+    defer cfg_watcher.deinit();
+
+    var ui = RuntimeUi{};
+    applyConfigToRuntime(&ui, &cfg_watcher.config);
+    if (cli.tab_position) |pos| ui.tab_position = mapTabPos(pos);
+    if (cli.theme_name) |tname| ui.theme = ui_config.resolveTheme(tname);
+    if (cli.hud_open) |open| ui.hud_open = open;
 
     var win = try window_mod.Window.init(.{
         .title = "IZhyll Console",
         .width = 1280,
         .height = 760,
-        .vsync = cfg.smoke_frames == null,
+        .vsync = cli.smoke_frames == null,
     });
     defer win.deinit();
 
@@ -335,35 +653,44 @@ pub fn main(init: std.process.Init) !void {
     defer renderer.deinit();
 
     var atlas = try font_atlas.FontAtlas.init(allocator, .{
-        .family = cfg.font_family,
-        .size_pt = cfg.font_size_pt,
+        .family = cli.font_family orelse cfg_watcher.config.font_family,
+        .size_pt = cli.font_size_pt orelse cfg_watcher.config.font_size_pt,
     });
     defer atlas.deinit();
     const metrics = atlas.cellMetrics();
-    const theme = ui_types.ThemeColors{};
 
     const initial_size = win.drawableSize();
-    const init_content = computeContentRect(@intCast(initial_size.width_px), @intCast(initial_size.height_px), &cfg);
-    const init_cols: u16 = @intCast(@max(20, @divTrunc(init_content.w, @max(1, @as(i32, metrics.width_px)))));
-    const init_rows: u16 = @intCast(@max(6, @divTrunc(init_content.h, @max(1, @as(i32, metrics.height_px)))));
+    const init_layout = ui_chrome.computeLayout(
+        @intCast(initial_size.width_px),
+        @intCast(initial_size.height_px),
+        ui.tab_position,
+        ui.sidebar_width_px,
+        ui.status_bar_bottom,
+        ui.hud_open,
+        ui.hud_width_px,
+        metrics,
+    );
+    const init_cols: u16 = @intCast(@max(20, @divTrunc(init_layout.content_rect.w, @max(1, @as(i32, metrics.width_px)))));
+    const init_rows: u16 = @intCast(@max(6, @divTrunc(init_layout.content_rect.h, @max(1, @as(i32, metrics.height_px)))));
 
-    const use_izhyll_flags = std.mem.endsWith(u8, shell_bin, "izhyll");
-    const init_argv = if (use_izhyll_flags)
-        try term_session.buildIzhyllArgv(allocator, shell_bin, cfg.security, cfg.command)
-    else if (cfg.command) |cmd|
-        try allocator.dupe([]const u8, &.{ shell_bin, "-c", cmd })
-    else
-        try allocator.dupe([]const u8, &.{shell_bin});
+    const init_argv = try spawnCommandArgv(allocator, shell_bin, cli.security, cli.command);
     defer allocator.free(init_argv);
 
     var mgr = try term_session.SessionManager.init(
         allocator,
         "Workspace 1",
-        cfg.security,
+        cli.security,
         .{ .argv = init_argv, .cols = init_cols, .rows = init_rows },
-        term_contracts.default_scrollback_lines,
+        cfg_watcher.config.scrollback_lines,
     );
     defer mgr.deinit();
+
+    var palette_state = ui_palette.PaletteState.init();
+    defer palette_state.deinit(allocator);
+    if (cli.palette_open) try palette_state.openPalette(allocator);
+
+    var hud_state = ui_hud.HudState.init();
+    defer hud_state.deinit(allocator);
 
     var batch = gl_renderer.RenderBatch.init();
     defer batch.deinit(allocator);
@@ -376,8 +703,42 @@ pub fn main(init: std.process.Init) !void {
 
     while (running) {
         const now_ms = monotonicMs();
+
+        // Hot-reload `~/.config/izhyll/ui.json` every ~250ms (or every frame in smoke mode)
+        if (cli.smoke_frames != null or now_ms - ui.last_config_poll_ms >= 250) {
+            ui.last_config_poll_ms = now_ms;
+            if (cfg_watcher.pollReload()) {
+                applyConfigToRuntime(&ui, &cfg_watcher.config);
+                const new_layout = ui_chrome.computeLayout(
+                    @intCast(win_w),
+                    @intCast(win_h),
+                    ui.tab_position,
+                    ui.sidebar_width_px,
+                    ui.status_bar_bottom,
+                    ui.hud_open,
+                    ui.hud_width_px,
+                    metrics,
+                );
+                syncPaneSizesForLayout(&mgr, &new_layout, metrics) catch {};
+                needs_redraw = true;
+            }
+        }
+
         const bytes_read = try mgr.pump(if (needs_redraw) 1 else 16, now_ms);
         if (bytes_read > 0) needs_redraw = true;
+
+        // Keep Agent HUD SHA-256 receipt feed synced to active pane
+        const active_pane_id = mgr.mux.activePaneId();
+        if (ui.last_hud_pane_id != active_pane_id) {
+            hud_state.resetFeed(allocator);
+            ui.last_hud_pane_id = active_pane_id;
+        }
+        if (mgr.mux.paneMeta(active_pane_id)) |meta| {
+            if (meta.security.receipts_path) |rpath| {
+                const new_receipts = hud_state.tailReceipts(allocator, rpath) catch 0;
+                if (new_receipts > 0) needs_redraw = true;
+            }
+        }
 
         while (try win.pollEvent(allocator)) |owned_ev| {
             var ev = owned_ev;
@@ -388,14 +749,17 @@ pub fn main(init: std.process.Init) !void {
                 .resized => |sz| {
                     win_w = sz.width_px;
                     win_h = sz.height_px;
-                    const content = computeContentRect(@intCast(win_w), @intCast(win_h), &cfg);
-                    const cell_vp = term_mux.Rect{
-                        .x = 0,
-                        .y = 0,
-                        .w = @intCast(@max(2, @divTrunc(content.w, @max(1, @as(i32, metrics.width_px))))),
-                        .h = @intCast(@max(1, @divTrunc(content.h, @max(1, @as(i32, metrics.height_px))))),
-                    };
-                    try mgr.syncLayoutSizes(cell_vp, 1);
+                    const layout = ui_chrome.computeLayout(
+                        @intCast(win_w),
+                        @intCast(win_h),
+                        ui.tab_position,
+                        ui.sidebar_width_px,
+                        ui.status_bar_bottom,
+                        ui.hud_open,
+                        ui.hud_width_px,
+                        metrics,
+                    );
+                    try syncPaneSizesForLayout(&mgr, &layout, metrics);
                     needs_redraw = true;
                 },
                 .focus_changed => |focused| {
@@ -406,58 +770,52 @@ pub fn main(init: std.process.Init) !void {
                     needs_redraw = true;
                 },
                 .key_down => |key| {
-                    if (key.mods.ctrl and key.mods.shift) {
+                    // Global Palette toggle: Ctrl+Shift+P
+                    if (key.mods.ctrl and key.mods.shift and key.key == .char and std.ascii.toLower(@intCast(key.key.char & 0x7f)) == 'p') {
+                        palette_state.toggle(allocator) catch {};
+                        needs_redraw = true;
+                        continue;
+                    }
+                    if (palette_state.open) {
                         switch (key.key) {
-                            .char => |cp| switch (std.ascii.toLower(@intCast(cp & 0x7f))) {
-                                'd' => {
-                                    _ = mgr.spawnSplit(.vertical, 0.5, cfg.security, .{ .argv = init_argv, .cols = init_cols, .rows = init_rows }) catch {};
-                                    needs_redraw = true;
-                                    continue;
-                                },
-                                'e' => {
-                                    _ = mgr.spawnSplit(.horizontal, 0.5, cfg.security, .{ .argv = init_argv, .cols = init_cols, .rows = init_rows }) catch {};
-                                    needs_redraw = true;
-                                    continue;
-                                },
-                                't' => {
-                                    _ = mgr.spawnWorkspace("Workspace", cfg.security, .{ .argv = init_argv, .cols = init_cols, .rows = init_rows }) catch {};
-                                    needs_redraw = true;
-                                    continue;
-                                },
-                                'z' => {
-                                    mgr.mux.toggleZoom();
-                                    needs_redraw = true;
-                                    continue;
-                                },
-                                'b' => {
-                                    cfg.tab_position = switch (cfg.tab_position) {
-                                        .sidebar_left => .sidebar_right,
-                                        .sidebar_right => .bottom,
-                                        .bottom => .hidden,
-                                        .hidden => .sidebar_left,
-                                    };
-                                    needs_redraw = true;
-                                    continue;
-                                },
-                                'v' => {
-                                    if (window_mod.getClipboardText(allocator) catch null) |clip| {
-                                        defer allocator.free(clip);
-                                        if (mgr.paneById(mgr.mux.activePaneId())) |fpane| {
-                                            const pasted = term_keyboard.encodePaste(allocator, clip, fpane.emu.modes) catch continue;
-                                            defer allocator.free(pasted);
-                                            mgr.sendInput(fpane.id, pasted) catch {};
-                                        }
-                                    }
-                                    needs_redraw = true;
-                                    continue;
-                                },
-                                else => {},
+                            .escape => palette_state.close(),
+                            .up => palette_state.moveUp(),
+                            .down => palette_state.moveDown(),
+                            .backspace => palette_state.backspace(allocator) catch {},
+                            .enter => {
+                                if (palette_state.confirm()) |act| {
+                                    executePaletteAction(allocator, act, &mgr, &ui, &cfg_watcher, shell_bin, cli.security, init_cols, init_rows, @intCast(win_w), @intCast(win_h), metrics);
+                                }
                             },
                             else => {},
                         }
+                        needs_redraw = true;
+                        continue;
                     }
 
-                    // Send non-plain-text keys (Enter, Tab, Arrows, Ctrl+*, Alt+*, F1..F12)
+                    if (key.mods.ctrl and key.mods.shift and key.key == .char) {
+                        const maybe_act: ?ui_palette.PaletteAction = switch (std.ascii.toLower(@intCast(key.key.char & 0x7f))) {
+                            'd' => .split_vertical,
+                            'e' => .split_horizontal,
+                            't' => .new_workspace,
+                            'w' => .close_pane,
+                            'z' => .toggle_zoom,
+                            'b' => .cycle_sidebar,
+                            'f' => .set_zen_mode,
+                            'a' => .toggle_agent_hud,
+                            'u' => .undo_safe_trash,
+                            'r' => .reload_config,
+                            'c' => .copy_selection,
+                            'v' => .paste_clipboard,
+                            else => null,
+                        };
+                        if (maybe_act) |act| {
+                            executePaletteAction(allocator, act, &mgr, &ui, &cfg_watcher, shell_bin, cli.security, init_cols, init_rows, @intCast(win_w), @intCast(win_h), metrics);
+                            needs_redraw = true;
+                            continue;
+                        }
+                    }
+
                     const is_plain_char = (key.key == .char) and !key.mods.ctrl and !key.mods.alt and !key.mods.super;
                     if (!is_plain_char) {
                         if (mgr.paneById(mgr.mux.activePaneId())) |fpane| {
@@ -469,7 +827,15 @@ pub fn main(init: std.process.Init) !void {
                     }
                 },
                 .text_input => |text| {
-                    mgr.sendInput(mgr.mux.activePaneId(), text) catch {};
+                    if (palette_state.open) {
+                        var view = std.unicode.Utf8View.initUnchecked(text);
+                        var it = view.iterator();
+                        while (it.nextCodepoint()) |cp| {
+                            palette_state.pushChar(allocator, cp) catch {};
+                        }
+                    } else {
+                        mgr.sendInput(mgr.mux.activePaneId(), text) catch {};
+                    }
                     needs_redraw = true;
                 },
                 .file_drop => |quoted_path| {
@@ -477,12 +843,67 @@ pub fn main(init: std.process.Init) !void {
                     needs_redraw = true;
                 },
                 .mouse => |m| {
-                    if (m.button == .wheel_up or m.button == .wheel_down) {
-                        if (mgr.paneById(mgr.mux.activePaneId())) |fpane| {
+                    const cur_layout = ui_chrome.computeLayout(
+                        @intCast(win_w),
+                        @intCast(win_h),
+                        ui.tab_position,
+                        ui.sidebar_width_px,
+                        ui.status_bar_bottom,
+                        ui.hud_open,
+                        ui.hud_width_px,
+                        metrics,
+                    );
+                    if (m.pressed and m.button == .left) {
+                        if (palette_state.open) {
+                            if (palette_state.hitTestRow(@intCast(win_w), @intCast(win_h), metrics, m.x_px, m.y_px)) |row_idx| {
+                                palette_state.selected = row_idx;
+                                if (palette_state.confirm()) |act| {
+                                    executePaletteAction(allocator, act, &mgr, &ui, &cfg_watcher, shell_bin, cli.security, init_cols, init_rows, @intCast(win_w), @intCast(win_h), metrics);
+                                }
+                            } else {
+                                palette_state.close();
+                            }
+                            needs_redraw = true;
+                            continue;
+                        }
+                        if (ui.hud_open and cur_layout.hud_rect.contains(m.x_px, m.y_px)) {
+                            const cards = collectPaneCards(allocator, &mgr) catch continue;
+                            defer allocator.free(cards);
+                            switch (ui_hud.hitTest(&hud_state, cur_layout.hud_rect, cards, metrics, m.x_px, m.y_px)) {
+                                .close_btn => executePaletteAction(allocator, .toggle_agent_hud, &mgr, &ui, &cfg_watcher, shell_bin, cli.security, init_cols, init_rows, @intCast(win_w), @intCast(win_h), metrics),
+                                .undo_trash_btn => executePaletteAction(allocator, .undo_safe_trash, &mgr, &ui, &cfg_watcher, shell_bin, cli.security, init_cols, init_rows, @intCast(win_w), @intCast(win_h), metrics),
+                                .clear_alert_btn => {
+                                    for (mgr.panes.items) |*p| {
+                                        p.telemetry.clearAlert(allocator);
+                                        if (mgr.mux.paneMeta(p.id)) |meta| meta.unread_alert = false;
+                                    }
+                                },
+                                .pane_card => |pid| mgr.mux.focusPane(pid) catch {},
+                                .none => {},
+                            }
+                            needs_redraw = true;
+                            continue;
+                        }
+                        const ws_items = collectWorkspaceItems(allocator, &mgr) catch continue;
+                        defer allocator.free(ws_items);
+                        switch (ui_chrome.hitTest(&cur_layout, ws_items, metrics, m.x_px, m.y_px)) {
+                            .workspace => |ws_id| mgr.mux.switchWorkspace(ws_id) catch {},
+                            .new_workspace => executePaletteAction(allocator, .new_workspace, &mgr, &ui, &cfg_watcher, shell_bin, cli.security, init_cols, init_rows, @intCast(win_w), @intCast(win_h), metrics),
+                            .open_palette => palette_state.toggle(allocator) catch {},
+                            .toggle_hud => executePaletteAction(allocator, .toggle_agent_hud, &mgr, &ui, &cfg_watcher, shell_bin, cli.security, init_cols, init_rows, @intCast(win_w), @intCast(win_h), metrics),
+                            .undo_trash => executePaletteAction(allocator, .undo_safe_trash, &mgr, &ui, &cfg_watcher, shell_bin, cli.security, init_cols, init_rows, @intCast(win_w), @intCast(win_h), metrics),
+                            .cycle_layout => executePaletteAction(allocator, .cycle_sidebar, &mgr, &ui, &cfg_watcher, shell_bin, cli.security, init_cols, init_rows, @intCast(win_w), @intCast(win_h), metrics),
+                            .content, .none => {},
+                        }
+                        needs_redraw = true;
+                    } else if (m.button == .wheel_up or m.button == .wheel_down) {
+                        if (ui.hud_open and cur_layout.hud_rect.contains(m.x_px, m.y_px)) {
+                            hud_state.scroll(if (m.button == .wheel_up) -2 else 2);
+                        } else if (mgr.paneById(mgr.mux.activePaneId())) |fpane| {
                             if (fpane.emu.modes.mouse_tracking != .none) {
                                 var seq_buf: [64]u8 = undefined;
-                                const col: u16 = @intCast(@max(1, @divTrunc(m.x_px, @max(1, @as(i32, metrics.width_px))) + 1));
-                                const row: u16 = @intCast(@max(1, @divTrunc(m.y_px, @max(1, @as(i32, metrics.height_px))) + 1));
+                                const col: u16 = @intCast(@max(1, @divTrunc(m.x_px - cur_layout.content_rect.x, @max(1, @as(i32, metrics.width_px))) + 1));
+                                const row: u16 = @intCast(@max(1, @divTrunc(m.y_px - cur_layout.content_rect.y, @max(1, @as(i32, metrics.height_px))) + 1));
                                 const seq = term_keyboard.encodeMouse(.{
                                     .button = if (m.button == .wheel_up) .wheel_up else .wheel_down,
                                     .col = col,
@@ -498,19 +919,18 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
-        // Respect DEC ?2026 synchronized output on the focused pane so TUI frames never tear.
         const focused_sync = if (mgr.paneById(mgr.mux.activePaneId())) |fp| fp.emu.modes.sync_output else false;
-        if ((needs_redraw and !focused_sync) or cfg.smoke_frames != null) {
-            try buildFrameBatch(allocator, &batch, &mgr, &atlas, metrics, &theme, @intCast(win_w), @intCast(win_h), &cfg);
+        if ((needs_redraw and !focused_sync) or cli.smoke_frames != null) {
+            try buildFrameBatch(allocator, &batch, &mgr, &atlas, metrics, &ui, &palette_state, &hud_state, @intCast(win_w), @intCast(win_h));
             if (atlas.dirty) {
                 renderer.uploadAtlasR8(atlas.atlas_width, atlas.atlas_height, atlas.pixels);
                 atlas.clearDirty();
             }
-            renderer.render(win_w, win_h, theme.bg, &batch);
+            renderer.render(win_w, win_h, ui.theme.bg, &batch);
             win.swapBuffers();
             needs_redraw = false;
             frames_rendered += 1;
-            if (cfg.smoke_frames) |limit| {
+            if (cli.smoke_frames) |limit| {
                 if (frames_rendered >= limit) running = false;
             }
         }
@@ -522,4 +942,8 @@ test {
     _ = font_atlas;
     _ = gl_renderer;
     _ = window_mod;
+    _ = ui_config;
+    _ = ui_chrome;
+    _ = ui_palette;
+    _ = ui_hud;
 }

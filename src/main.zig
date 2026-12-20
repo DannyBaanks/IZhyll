@@ -139,4 +139,8 @@ test {
     _ = @import("term/session.zig");
     _ = @import("ui/types.zig");
     _ = @import("ui/gl_renderer.zig");
+    _ = @import("ui/config.zig");
+    _ = @import("ui/chrome.zig");
+    _ = @import("ui/palette.zig");
+    _ = @import("ui/agent_hud.zig");
 }
