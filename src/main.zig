@@ -138,4 +138,5 @@ test {
     _ = @import("term/agent_watcher.zig");
     _ = @import("term/session.zig");
     _ = @import("ui/types.zig");
+    _ = @import("ui/gl_renderer.zig");
 }

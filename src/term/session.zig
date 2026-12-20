@@ -156,7 +156,7 @@ pub const SessionManager = struct {
         const ids = try self.mux.createWorkspace(name, security);
         errdefer self.mux.closeWorkspace(ids.workspace_id) catch {};
         try self.attachPane(ids.pane_id, spawn_opts);
-        return ids;
+        return .{ .workspace_id = ids.workspace_id, .pane_id = ids.pane_id };
     }
 
     pub fn paneById(self: *SessionManager, pane_id: u32) ?*PaneRuntime {
