@@ -102,20 +102,34 @@ pub fn apply(config: Config) Error!void {
     if (linux.errno(restrict_rc) != .SUCCESS) return Error.LandlockRestrict;
 }
 
+const file_access: u64 = WRITE_FILE | TRUNCATE;
+
 fn addPathRule(ruleset_fd: i32, path: [:0]const u8, access: u64) Error!void {
     const open_rc = linux.open(path.ptr, .{ .PATH = true, .CLOEXEC = true }, 0);
     if (linux.errno(open_rc) != .SUCCESS) return Error.InvalidRootPath;
     const parent_fd: i32 = @intCast(open_rc);
     defer _ = linux.close(parent_fd);
 
-    const attr = PathBeneathAttr{ .allowed_access = access, .parent_fd = parent_fd };
-    const rc = linux.syscall4(
+    var attr = PathBeneathAttr{ .allowed_access = access, .parent_fd = parent_fd };
+    var rc = linux.syscall4(
         .landlock_add_rule,
         @intCast(ruleset_fd),
         LANDLOCK_RULE_PATH_BENEATH,
         @intFromPtr(&attr),
         0,
     );
+    // Landlock rejects directory-only rights (MAKE_*, REMOVE_*, REFER) on files/char devices
+    // such as /dev/ptmx or single-file roots with EINVAL; retry with file-only rights.
+    if (linux.errno(rc) == .INVAL and (access & ~file_access) != 0) {
+        attr.allowed_access = access & file_access;
+        rc = linux.syscall4(
+            .landlock_add_rule,
+            @intCast(ruleset_fd),
+            LANDLOCK_RULE_PATH_BENEATH,
+            @intFromPtr(&attr),
+            0,
+        );
+    }
     if (linux.errno(rc) != .SUCCESS) return Error.LandlockAddRule;
 }
 
@@ -223,4 +237,14 @@ test "workspace_dev allows writes and removals in roots, blocks outside writes" 
 test "workspace modes require at least one write root" {
     try testing.expectError(Error.EmptyWriteRoots, apply(.{ .mode = .workspace_safe }));
     try testing.expectError(Error.EmptyWriteRoots, apply(.{ .mode = .workspace_dev }));
+}
+
+test "non-directory write root falls back to file-only Landlock rights" {
+    reset();
+    const config = Config{
+        .mode = .workspace_dev,
+        .write_roots = &.{ ws_root, "/dev/ptmx" },
+    };
+    try testing.expectEqual(@as(u8, 0), try runChild(config, .write_ws));
+    try testing.expectEqual(eacces, try runChild(config, .write_outside));
 }
