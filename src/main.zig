@@ -133,4 +133,8 @@ test {
     _ = @import("term/grid.zig");
     _ = @import("term/keyboard.zig");
     _ = @import("term/emulator.zig");
+    _ = @import("term/pty.zig");
+    _ = @import("term/mux.zig");
+    _ = @import("term/agent_watcher.zig");
+    _ = @import("term/session.zig");
 }
