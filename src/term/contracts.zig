@@ -6,7 +6,12 @@
 //! and headless in CI.
 
 const std = @import("std");
-const core_contracts = @import("../contracts.zig");
+
+pub const SecurityMode = enum {
+    readonly,
+    workspace_safe,
+    workspace_dev,
+};
 
 pub const schema_version: u32 = 1;
 pub const default_cols: u16 = 120;
@@ -240,7 +245,7 @@ pub const AgentKind = enum {
 };
 
 pub const PaneSecurityProfile = struct {
-    mode: core_contracts.SecurityMode = .readonly,
+    mode: SecurityMode = .readonly,
     safe_delete: bool = false,
     workspace_root: []const u8 = "",
     agent_kind: AgentKind = .shell,
@@ -269,6 +274,6 @@ test "Cell blank and Modifiers Kitty bitmask invariants" {
 
 test "PaneSecurityProfile defaults fail closed to readonly" {
     const prof = PaneSecurityProfile{};
-    try std.testing.expectEqual(core_contracts.SecurityMode.readonly, prof.mode);
+    try std.testing.expectEqual(SecurityMode.readonly, prof.mode);
     try std.testing.expect(!prof.safe_delete);
 }
