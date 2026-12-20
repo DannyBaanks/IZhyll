@@ -1,4 +1,6 @@
 .zig-cache/
 zig-out/
 .runs/
+.izhyll-trash/
 __pycache__/
+*.pyc

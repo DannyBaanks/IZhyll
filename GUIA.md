@@ -15,10 +15,10 @@ izhyll --workspace-dev DIR --receipts ./audit.jsonl
 
 ```text
 IZhyll  |  Landlock:workspace_safe  |  help · workspace · exit
-IZhyll [~/Development/ISyCo Git/IZhyll] > workspace
+IZhyll [~/src/ISyCo Git/IZhyll] > workspace
 mode: workspace_safe
 write_roots:
-  - /home/danny/Development/ISyCo Git/IZhyll
+  - /workspace/ISyCo Git/IZhyll
 delete_roots: (none — kernel & policy blocked)
 receipts: seq=0 head=0000000000000000
 ```

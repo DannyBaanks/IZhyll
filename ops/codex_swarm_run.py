@@ -5,8 +5,8 @@ Defense-in-depth for Wave 4 (GPT-6 Luna xhigh on Codex):
   1. Fresh `--no-local` git clone in `.runs/codex-<task>-<ts>/clone` with `origin` removed.
   2. Ephemeral `CODEX_HOME` inside `<folder>/codex_home` containing ONLY a copy of
      the selected codex-dash profile's `auth.json` (0600), wiped in `finally:` on exit!
-     Neither the real codex-dash profile dir nor `/home/danny/Development/ISyCo` nor
-     the main IZhyll repo is writable.
+     Neither the real profile directory nor sibling repositories nor the main IZhyll
+     repo is writable.
   3. Launched strictly inside `izhyll --workspace-dev <clone>` with narrow `--allow-write`
      roots (clone, worker tmp, worker zig-cache, ephemeral codex_home, /dev/ptmx, /dev/pts).
      Everything else on disk is kernel-level READ-ONLY (EACCES).
@@ -244,7 +244,7 @@ def main() -> None:
     parser.add_argument("--task", required=True)
     parser.add_argument("--task-file", required=True)
     parser.add_argument("--allowed-file", required=True)
-    parser.add_argument("--account", default="maydoni")
+    parser.add_argument("--account", default="default")
     parser.add_argument("--model", default="gpt-6-luna")
     parser.add_argument("--effort", default="xhigh")
     parser.add_argument("--timeout", type=int, default=480)

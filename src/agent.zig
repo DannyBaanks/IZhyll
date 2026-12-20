@@ -910,7 +910,7 @@ test "exec_argv denies rm -rf outside scope before fork and records denial recei
     const raw = try handleRequestLine(
         a,
         &cfg,
-        "{\"v\":1,\"id\":\"d1\",\"action\":\"exec_argv\",\"argv\":[\"rm\",\"-rf\",\"/home/danny/Development/ISyCo\"]}",
+        "{\"v\":1,\"id\":\"d1\",\"action\":\"exec_argv\",\"argv\":[\"rm\",\"-rf\",\"/lab/ISyCo\"]}",
     );
     defer a.free(raw);
     const parsed = try parseResponse(a, raw);

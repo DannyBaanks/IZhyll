@@ -2,7 +2,7 @@
 
 Each worker gets:
   - A fresh `--no-local` git clone with `origin` removed (cannot push or touch main).
-  - Bubblewrap `--unshare-all` sandbox where `/home/danny` does not exist and
+  - Bubblewrap `--unshare-all` sandbox where `$HOME` is hidden behind an empty tmpfs and
     `/usr/bin/{rm,rmdir,unlink}` are bind-mounted to `/usr/bin/false`.
   - A local Unix-socket HTTP relay that injects the Adaption API key outside the sandbox,
     enforces the selected model and request ceiling, retries transient 429s gently,
@@ -299,7 +299,7 @@ def run_worker(
         cmd += ["--setenv", k, v]
 
     pre = """set -eu
-test ! -e /home/danny
+test ! -e "$HOME" || [ "$(ls -A "$HOME" | wc -l)" -eq 0 ]
 test ! -e /run/user
 cmp /usr/bin/rm /usr/bin/false
 socat TCP-LISTEN:18983,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/run/api.sock &

@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies (readline + Zig 0.16.0)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libreadline-dev curl xz-utils
+          curl -fsSL https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz -o /tmp/zig.tar.xz
+          mkdir -p "$HOME/.local/opt"
+          tar -xf /tmp/zig.tar.xz -C "$HOME/.local/opt"
+          echo "$HOME/.local/opt/zig-x86_64-linux-0.16.0" >> "$GITHUB_PATH"
+
+      - name: Verify Zig & Linux Landlock ABI
+        run: |
+          zig version
+          uname -a
+
+      - name: Zig unit tests
+        run: zig build test -j1 --summary all
+
+      - name: Build ReleaseSafe binary
+        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline -j1
+
+      - name: CLI diagnostic & receipt verification suite
+        run: IZHYLL_BIN="$PWD/zig-out/bin/izhyll" python3 -I tests/cli.py -v
+
+      - name: End-to-end shell, Landlock, incident regressions & PTY suite
+        run: IZHYLL_BIN="$PWD/zig-out/bin/izhyll" python3 -I tests/shell.py -v
+
+      - name: Python persistent agent client self-test
+        run: IZHYLL_BIN="$PWD/zig-out/bin/izhyll" python3 -I ops/izhyll_client.py --self-test
+
+      - name: Differential Fuzzer Deletista (Bash vs IZhyll, 200 cases)
+        run: IZHYLL_BIN="$PWD/zig-out/bin/izhyll" python3 -I tests/fuzz_deletist.py --cases 200 --seed 20261219 --json
