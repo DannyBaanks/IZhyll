@@ -53,9 +53,12 @@ fn report(err: anyerror) u8 {
     host.write(2, "\n");
     if (err == error.HomeAsWorkspace) host.write(2, "izhyll: refusing workspace_dev on $HOME or a parent of it. " ++
         "cd into a project (or pass its directory); --allow-home-workspace overrides.\n");
+    if (err == error.ProfileEscapesWorkspace) host.write(2, "izhyll: a profile can only name paths inside the workspace; " ++
+        "pass --allow-write or --receipts yourself for anything else.\n");
+    if (err == error.NotAReceiptJournal) host.write(2, "izhyll: refusing to append receipts: the file exists and does not end in a valid entry.\n");
     return switch (err) {
         error.RemovalOrTruncationDenied, error.PlanNotAllowed, error.PolicyDenied, error.RedirectDenied => 126,
-        error.LandlockAbi3Required, error.LandlockCreate, error.LandlockAddRule, error.LandlockRestrict, error.InvalidRootPath, error.EmptyWriteRoots, error.HomeAsWorkspace => 125,
+        error.LandlockAbi3Required, error.LandlockCreate, error.LandlockAddRule, error.LandlockRestrict, error.InvalidRootPath, error.EmptyWriteRoots, error.HomeAsWorkspace, error.ProfileEscapesWorkspace, error.NotAReceiptJournal => 125,
         else => 2,
     };
 }
@@ -79,7 +82,7 @@ fn prompt(buf: []u8, status: u8) [:0]const u8 {
     return text;
 }
 
-fn interactive(state: *engine.State) u8 {
+fn interactive(state: *engine.State, history_fd: ?i32) u8 {
     _ = c.setlocale(c.LC_CTYPE, "");
     _ = c.signal(c.SIGINT, interrupt);
     _ = c.signal(c.SIGQUIT, c.SIG_IGN);
@@ -140,7 +143,10 @@ fn interactive(state: *engine.State) u8 {
                     c.add_history(z.ptr);
                 } else |_| {}
             } else |_| {}
-            _ = hist_store.record(hist_alloc, line, hist_path) catch false;
+            const recorded = hist_store.record(hist_alloc, line, null) catch false;
+            if (recorded) if (history_fd) |fd| {
+                completion.appendHistoryLine(hist_alloc, fd, hist_store.entries.items[hist_store.entries.items.len - 1]) catch {};
+            };
         }
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
@@ -150,6 +156,17 @@ fn interactive(state: *engine.State) u8 {
         if (state.status == 130) host.write(2, "\n");
     }
     return state.status;
+}
+
+fn openHistory(a: std.mem.Allocator) ?i32 {
+    const home = host.env("HOME") orelse return null;
+    const path = completion.defaultHistoryPath(a, home) catch return null;
+    return completion.openHistoryForAppend(a, path) catch {
+        host.write(2, "izhyll: warning: cannot open ");
+        host.write(2, path);
+        host.write(2, "; this session's history will not be saved\n");
+        return null;
+    };
 }
 
 fn script(a: std.mem.Allocator, path: ?[:0]const u8) ![]const u8 {
@@ -184,6 +201,25 @@ fn canonicalRoot(a: std.mem.Allocator, raw: []const u8) ![:0]const u8 {
     return norm_z;
 }
 
+/// A profile may come from a cloned repository: only the CLI can grant paths elsewhere.
+fn requireInsideRoots(path: []const u8, ws_base: []const u8, cli_roots: []const []const u8) !void {
+    if (policy.isWithinRoot(path, ws_base)) return;
+    for (cli_roots) |r| if (policy.isWithinRoot(path, r)) return;
+    host.write(2, "izhyll: profile path outside the workspace: ");
+    host.write(2, path);
+    host.write(2, "\n");
+    return error.ProfileEscapesWorkspace;
+}
+
+/// The journal may not exist yet, so resolve symlinks in its directory only;
+/// the file itself is opened with O_NOFOLLOW.
+fn profileReceiptPath(a: std.mem.Allocator, ws_base: []const u8, raw: []const u8) ![:0]const u8 {
+    const norm = policy.normalizePath(a, ws_base, raw) catch return error.ProfileEscapesWorkspace;
+    const dir = std.fs.path.dirname(norm) orelse return error.ProfileEscapesWorkspace;
+    const real_dir = (try host.realpathAlloc(a, try a.dupeZ(u8, dir))) orelse return error.CannotOpenReceiptFile;
+    return std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ std.mem.trimEnd(u8, real_dir, "/"), std.fs.path.basename(norm) }, 0);
+}
+
 fn session(a: std.mem.Allocator, args: []const [:0]const u8) !u8 {
     var mode: contracts.SecurityMode = .readonly;
     var cli_mode_explicit = false;
@@ -192,6 +228,7 @@ fn session(a: std.mem.Allocator, args: []const [:0]const u8) !u8 {
     var profile_path: ?[:0]const u8 = null;
     var raw_roots: std.ArrayList([]const u8) = .empty;
     var receipt_path: ?[:0]const u8 = null;
+    var receipt_from_profile = false;
     var force = false;
     var agent_mode = false;
     var command_text: ?[:0]const u8 = null;
@@ -359,10 +396,21 @@ fn session(a: std.mem.Allocator, args: []const [:0]const u8) !u8 {
         loaded_profile = prof;
         mode = profile.effectiveMode(mode, cli_mode_explicit, prof.mode);
         if (prof.safe_delete) safe_delete = true;
-        if (receipt_path == null) {
-            if (prof.receipts) |pr| receipt_path = try a.dupeZ(u8, pr);
+        const cli_roots = try a.alloc([]const u8, raw_roots.items.len);
+        for (raw_roots.items, cli_roots) |r, *out| out.* = try canonicalRoot(a, r);
+        if (prof.receipts) |pr| {
+            if (receipt_path == null) {
+                const rp = try profileReceiptPath(a, ws_base, pr);
+                try requireInsideRoots(rp, ws_base, cli_roots);
+                receipt_path = rp;
+                receipt_from_profile = true;
+            }
         }
-        for (prof.allow_write) |aw| try raw_roots.append(a, aw);
+        for (prof.allow_write) |aw| {
+            const canon = try canonicalRoot(a, aw);
+            try requireInsideRoots(canon, ws_base, cli_roots);
+            try raw_roots.append(a, canon);
+        }
         if (mode != .readonly and raw_roots.items.len == 0) {
             try raw_roots.append(a, ws_base);
         }
@@ -393,7 +441,9 @@ fn session(a: std.mem.Allocator, args: []const [:0]const u8) !u8 {
     defer state.deinit();
 
     if (receipt_path) |rp| {
-        state.receipt_fd = try host.openReceiptFile(rp.ptr);
+        const fd = try host.openReceiptFile(rp.ptr, !receipt_from_profile);
+        state.receipt_fd = fd;
+        state.receipts.attach(a, fd) catch |err| return if (err == error.InvalidJournalTail) error.NotAReceiptJournal else err;
     }
 
     var protected: std.ArrayList([]const u8) = .empty;
@@ -415,6 +465,11 @@ fn session(a: std.mem.Allocator, args: []const [:0]const u8) !u8 {
         .protected_paths = protected.items,
         .safe_delete = safe_delete and mode == .workspace_dev,
     };
+
+    // Like receipts, history lives outside the workspace: open it before Landlock
+    // and append through the descriptor, which executed programs never inherit.
+    const is_interactive = !agent_mode and command_text == null and script_path == null and (tty or force);
+    const history_fd: ?i32 = if (is_interactive) openHistory(a) else null;
 
     try host.protect(.{
         .mode = mode,
@@ -455,8 +510,8 @@ fn session(a: std.mem.Allocator, args: []const [:0]const u8) !u8 {
         engine.runExitTrap(a, &state);
         return state.status;
     }
-    if (tty or force) {
-        const rc = interactive(&state);
+    if (is_interactive) {
+        const rc = interactive(&state, history_fd);
         engine.runExitTrap(a, &state);
         return rc;
     }

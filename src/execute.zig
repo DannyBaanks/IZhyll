@@ -52,6 +52,7 @@ pub const State = struct {
     heredocs: []const heredoc.Heredoc = &.{},
     receipts: receipt.Chain = .{},
     receipt_fd: ?c_int = null,
+    receipt_warned: bool = false,
     script_name: []const u8 = "izhyll",
     positional: []const []const u8 = &.{},
 
@@ -123,7 +124,7 @@ fn emitReceipt(
     const fd = state.receipt_fd orelse return;
     const raw_argv = a.alloc([]const u8, args.len) catch return;
     for (args, 0..) |arg, idx| raw_argv[idx] = arg;
-    const line = state.receipts.recordLine(a, .{
+    state.receipts.append(a, fd, .{
         .timestamp_ms = host.nowMillis(),
         .mode = state.scope.mode,
         .cwd = cwd,
@@ -131,9 +132,13 @@ fn emitReceipt(
         .decision = verdict.decision,
         .reason = verdict.reason,
         .exit_code = exit_code,
-    }) catch return;
-    write(fd, line);
-    write(fd, "\n");
+    }) catch |err| {
+        if (state.receipt_warned) return;
+        state.receipt_warned = true;
+        write(2, "izhyll: warning: command not recorded in receipts: ");
+        write(2, @errorName(err));
+        write(2, "\n");
+    };
 }
 
 fn printPolicyDenial(kind_label: []const u8, verdict: contracts.PolicyVerdict, detail: ?[]const u8) void {
@@ -158,9 +163,8 @@ fn detachChildReceipts(state: *State) void {
 
 fn cmdSubRunner(raw_ctx: *anyopaque, command: []const u8) u8 {
     const state: *State = @ptrCast(@alignCast(raw_ctx));
-    // Child process inherits Landlock and workspace policy automatically;
-    // detach receipt_fd so forked children never fork the parent's seq chain.
-    detachChildReceipts(state);
+    // Child process inherits Landlock and workspace policy automatically, and
+    // records its own commands: journal appends are locked across processes.
     state.exiting = false;
     state.returning = false;
     state.errexit_triggered = false;
@@ -181,7 +185,9 @@ fn cmdSubRunner(raw_ctx: *anyopaque, command: []const u8) u8 {
     return state.status;
 }
 
+/// The agent server records one receipt per call, so the evaluator stays silent.
 pub fn runCommandForAgent(raw_ctx: *anyopaque, command: []const u8) u8 {
+    detachChildReceipts(@ptrCast(@alignCast(raw_ctx)));
     return cmdSubRunner(raw_ctx, command);
 }
 
@@ -769,6 +775,9 @@ fn builtin(a: Allocator, state: *State, args: []const [:0]const u8, arg_quoted: 
         const sub_args = args[1..];
         const sub_argv = try a.allocSentinel(?[*:0]const u8, sub_args.len, null);
         for (sub_args, 0..) |sa, i| sub_argv[i] = sa.ptr;
+        // A successful exec never returns, so record it first (its exit code is unknown).
+        var cwd_buf: [4096]u8 = undefined;
+        emitReceipt(a, state, currentDir(&cwd_buf), args, .{ .decision = .allow, .reason = .allowed }, 0);
         const code = external(a, .{
             .plan = .{ .argv = &.{}, .decision = .allow },
             .assignments = &.{},
@@ -1658,7 +1667,6 @@ fn evalSubshellBody(a: Allocator, state: *State, ss: script.SubshellGroup) anyer
         _ = c.signal(c.SIGINT, c.SIG_DFL);
         _ = c.signal(c.SIGQUIT, c.SIG_DFL);
         _ = c.signal(c.SIGPIPE, c.SIG_DFL);
-        detachChildReceipts(state);
         state.interactive = false;
         evalList(a, state, ss.body) catch |err| {
             write(2, "izhyll: ");
@@ -1754,7 +1762,6 @@ fn evalPipeline(a: Allocator, state: *State, pl: script.Pipeline) anyerror!void 
                 _ = c.signal(c.SIGINT, c.SIG_DFL);
                 _ = c.signal(c.SIGQUIT, c.SIG_DFL);
                 _ = c.signal(c.SIGPIPE, c.SIG_DFL);
-                detachChildReceipts(state);
                 if (input != -1 and c.dup2(input, 0) < 0) c._exit(125);
                 if (fds[1] != -1 and c.dup2(fds[1], 1) < 0) c._exit(125);
                 for ([_]c_int{ input, fds[0], fds[1] }) |fd| if (fd >= 0) {
@@ -1853,7 +1860,6 @@ fn evalAndOr(a: Allocator, state: *State, ao: script.AndOr) anyerror!void {
                     _ = c.close(dn);
                 }
             }
-            detachChildReceipts(state);
             state.interactive = false;
             var fg = ao;
             fg.background = false;

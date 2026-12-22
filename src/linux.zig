@@ -74,12 +74,13 @@ pub fn openRedirect(path: [*:0]const u8, kind: contracts.RedirectKind) !c_int {
     return @intCast(fd);
 }
 
-/// Opened BEFORE Landlock restriction with O_CLOEXEC so children can never access it.
-pub fn openReceiptFile(path: [*:0]const u8) !c_int {
+/// Opened BEFORE Landlock restriction with O_CLOEXEC so executed programs never inherit it.
+/// Readable too: the hash chain resumes from the last entry.
+pub fn openReceiptFile(path: [*:0]const u8, follow_symlink: bool) !c_int {
     const linux = std.os.linux;
     const fd = linux.open(
         path,
-        .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true },
+        .{ .ACCMODE = .RDWR, .CREAT = true, .APPEND = true, .CLOEXEC = true, .NOFOLLOW = !follow_symlink },
         0o600,
     );
     if (linux.errno(fd) != .SUCCESS) return error.CannotOpenReceiptFile;

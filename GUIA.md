@@ -63,7 +63,7 @@ izhyll --workspace . --receipts /tmp/izhyll-audit.jsonl -c 'echo ADAPTION_API_KE
 izhyll --verify-receipts /tmp/izhyll-audit.jsonl
 ```
 
-El archivo de recibos se abre **antes** de activar Landlock con `O_CLOEXEC`, así que los procesos hijos nunca pueden alterarlo ni truncarlo. Las credenciales tipo `*_KEY=`, `*_TOKEN=`, `*_SECRET=` y `Bearer ...` se redactan automáticamente antes de calcular el hash. Cualquier cambio de un solo byte en el archivo hace que `--verify-receipts` falle con salida `2`.
+El archivo de recibos se abre **antes** de activar Landlock con `O_CLOEXEC`, así que los programas que ejecutas no heredan el descriptor. Guárdalo **fuera** del workspace: si queda dentro, cualquier programa con permiso de escritura ahí puede modificarlo. También se registra lo que corre en `( )`, `$( )`, pipelines y `&`; varias sesiones pueden compartir el archivo, y si ya existe y no termina en un recibo válido, IZhyll se niega a usarlo. Las credenciales tipo `*_KEY=`, `*_TOKEN=`, `*_SECRET=` y `Bearer ...` se redactan automáticamente antes de calcular el hash. Cualquier cambio de un solo byte en el archivo hace que `--verify-receipts` falle con salida `2`.
 
 ## Diagnósticos sin ejecución
 
@@ -89,7 +89,7 @@ izhyll -c 'set -euo pipefail; ( cd src; pwd ); sleep 5 & jobs; kill -TERM %1; wa
 python3 -I tests/fuzz_deletist.py --cases 200 --seed 20261219 --json
 ```
 
-- **`izhyll --agent`**: atiende peticiones JSONL v1 (`ping`, `workspace`, `preview`, `exec_argv` sin parsing de shell, `exec_shell` con motor IZhyll) heredando Landlock, con timeout (mata el grupo de procesos y retorna `124`), tope de salida y recibo SHA-256 por llamada.
+- **`izhyll --agent`**: atiende peticiones JSONL v1 (`ping`, `workspace`, `preview`, `exec_argv` sin parsing de shell, `exec_shell` con motor IZhyll) heredando Landlock, con timeout (mata la sesión completa, incluidos los trabajos en segundo plano, y retorna `124`), tope de salida y recibo SHA-256 por llamada.
 - **Control de trabajos**: `&`, `$!`, `jobs`, `fg`, `bg`, `wait`, `kill` con grupos de procesos aislados.
 - **Heredocs / here-strings / subshells / `set`**: `<<EOF`, `<<'EOF'`, `<<-EOF`, `<<<`, `( ... )` y `set -e`/`-u`/`-o pipefail`/`--`.
 - **Regresiones verificadas**: `CLAUDE-INCIDENT-20261217-001` (Opus 5.5) y `CLAUDE-INCIDENT-20261219-002` (Sonnet 5.5, 3 workers ZiGit), más el **Fuzzer Deletista** con 0 escapes.
@@ -116,7 +116,7 @@ python3 -I ops/izhyll_client.py --self-test
 
 - **Recuperación acotada (`src/trash.zig`)**: `trash`, `undo`/`restore [--force] [id|last]`, `trash-list`, `trash-purge [keep]` y `--safe-delete` guardando objetos en `.izhyll-trash/` con manifiesto JSONL + SHA-256 y cuotas acotadas (`256` entradas / `64 MiB`), sin seguir symlinks fuera del workspace.
 - **Dataflow tipado (`src/dataflow.zig`)**: `df from-csv`, `to-csv`, `to-table`, `where`, `select`, `sort-by`, `group-count`, `stats` en memoria y a velocidad nativa.
-- **Perfiles, alias y traps (`src/profile.zig`)**: `alias`/`unalias` con detección de ciclos, `trap` (`EXIT`, `ERR`, señales) y `--profile .izhyll.json` con endurecimiento monotónico.
+- **Perfiles, alias y traps (`src/profile.zig`)**: `alias`/`unalias` con detección de ciclos, `trap` (`EXIT`, `ERR`, señales) y `--profile .izhyll.json` con endurecimiento monotónico: sus rutas `allow_write` y `receipts` deben quedar dentro del workspace; para otras rutas usa tú `--allow-write` o `--receipts`.
 
 ## IZhyll Console (`v1.0.0`) — Terminal GPU Zero-Top-Tabs y Paridad Shell 1:1
 
@@ -134,10 +134,11 @@ python3 -I ops/desktop_integration.py --install --bin "$HOME/.local/bin/izhyll-c
 python3 -I ops/package_deb.py --version 1.0.0 --out dist/izhyll-console_1.0.0_amd64.deb
 ```
 
-- **Atajos de `izhyll-console`**: `Ctrl+Shift+P` (Command Palette difusa), `Ctrl+Shift+A` (Agent HUD con recibos SHA-256 en vivo y botón `[Undo N]`), `Ctrl+Shift+B` (rotar barra `sidebar_left → sidebar_right → bottom → hidden` zen), `Ctrl+Shift+D`/`E` (splits vertical/horizontal), `Ctrl+Shift+T` (nuevo workspace), `Ctrl+Shift+Z` (zoom), `Ctrl+Shift+U` (`undo` safe-trash).
+- **Atajos de `izhyll-console`**: `Ctrl+Shift+P` (Command Palette difusa), `Ctrl+Shift+A` (Agent HUD con recibos SHA-256 en vivo y botón `[Undo N]`), `Ctrl+Shift+B` (rotar barra `sidebar_left → sidebar_right → bottom → hidden` zen), `Ctrl+Shift+D`/`E` (splits vertical/horizontal), `Ctrl+Shift+T` (nuevo workspace), `Ctrl+Shift+Z` (zoom), `Ctrl+Shift+U` (`undo` safe-trash). Historial de pantalla: rueda del ratón, `Shift+RePág`/`AvPág` y `Ctrl+Shift+Inicio`/`Fin`; al escribir vuelve al final (`Shift+rueda` si el programa captura el ratón).
 - **Hot-reload**: edita `~/.config/izhyll/ui.json` (temas `midnight`/`nebius`/`nord`/`gruvbox`/`paper`, `tab_position`, fuente) y la consola recarga en vivo sin cerrar tus sesiones.
-- **Builtins diarios 1:1 (M5)**: `source`/`.`, `eval`, `exec`, `shift`, `read [-r -p -n]`, `printf`, `type`, `command`, `local` en funciones, `[[ ... ]]` con glob `==` y regex Thompson-NFA `=~` (`$BASH_REMATCH_0..N`), `"$@"` sin word-splitting, e historial persistente en `~/.local/share/izhyll/history` con redacción automática de credenciales.
+- **Builtins diarios 1:1 (M5)**: `source`/`.`, `eval`, `exec`, `shift`, `read [-r -p -n]`, `printf`, `type`, `command`, `local` en funciones, `[[ ... ]]` con glob `==` y regex Thompson-NFA `=~` (`$BASH_REMATCH_0..N`), `"$@"` sin word-splitting, e historial persistente en `~/.local/share/izhyll/history` con redacción automática de credenciales (también en `--readonly`; una línea que empieza con espacio no se guarda).
 
 ## Límites conocidos
 
+- Un servicio que ya corre fuera de IZhyll (`systemd-run --user`, Docker, D-Bus, un servidor `tmux` abierto) puede escribir o borrar a petición de un comando confinado. Landlock no lo impide: IZhyll frena accidentes, no a un programa que busca escapar. Detalle en `SECURITY.md`.
 - Landlock no aísla red, IPC ni metadatos de archivos; usa solo programas de confianza y mantén `/bin/bash` como shell de login.

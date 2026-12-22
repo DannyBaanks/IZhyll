@@ -229,7 +229,9 @@ fn ensureParentDirs(allocator: std.mem.Allocator, path: []const u8) !void {
     }
 }
 
-fn appendLineToFile(allocator: std.mem.Allocator, path: []const u8, line: []const u8) !void {
+/// Opens (creating it, 0600) the history file for appending. Must run before
+/// Landlock: the file lies outside every workspace.
+pub fn openHistoryForAppend(allocator: std.mem.Allocator, path: []const u8) !i32 {
     try ensureParentDirs(allocator, path);
     const path_z = try allocator.dupeZ(u8, path);
     defer allocator.free(path_z);
@@ -240,11 +242,20 @@ fn appendLineToFile(allocator: std.mem.Allocator, path: []const u8, line: []cons
         0o600,
     );
     if (linux.errno(fd_rc) != .SUCCESS) return error.OpenFailed;
-    const fd: i32 = @intCast(fd_rc);
-    defer _ = linux.close(fd);
+    return @intCast(fd_rc);
+}
 
-    try writeAllFd(fd, line);
-    try writeAllFd(fd, "\n");
+/// One write per entry, so concurrent sessions do not interleave lines.
+pub fn appendHistoryLine(allocator: std.mem.Allocator, fd: i32, line: []const u8) !void {
+    const bytes = try std.mem.concat(allocator, u8, &.{ line, "\n" });
+    defer allocator.free(bytes);
+    try writeAllFd(fd, bytes);
+}
+
+fn appendLineToFile(allocator: std.mem.Allocator, path: []const u8, line: []const u8) !void {
+    const fd = try openHistoryForAppend(allocator, path);
+    defer _ = linux.close(fd);
+    try appendHistoryLine(allocator, fd, line);
 }
 
 fn readFileCapped(allocator: std.mem.Allocator, path: []const u8, max_bytes: usize) !?[]u8 {

@@ -36,6 +36,8 @@ const CliOverrides = struct {
     smoke_frames: ?u32 = null,
 };
 
+const wheel_lines: isize = 3;
+
 const SelectionState = struct {
     active: bool = false,
     dragging: bool = false,
@@ -411,6 +413,27 @@ fn spawnCommandArgv(
     return allocator.dupe([]const u8, &.{shell_bin});
 }
 
+/// User input: jump back to the live screen, then send.
+fn sendUserInput(mgr: *term_session.SessionManager, pane_id: u32, bytes: []const u8) void {
+    if (mgr.paneById(pane_id)) |pane| pane.emu.grid.view_offset = 0;
+    mgr.sendInput(pane_id, bytes) catch {};
+}
+
+/// Shift+PageUp/PageDown and Ctrl+Shift+Home/End move through the history.
+/// Full-screen programs have none, so there the keys go to the program.
+fn scrollKeyDelta(key: ui_types.KeyInput, grid: *const term_grid.Grid) ?isize {
+    if (grid.alt_active or !key.mods.shift or key.mods.alt or key.mods.super) return null;
+    const page: isize = @max(1, @as(isize, grid.rows) - 1);
+    const all: isize = @intCast(grid.scrollbackLen());
+    return switch (key.key) {
+        .page_up => if (key.mods.ctrl) null else page,
+        .page_down => if (key.mods.ctrl) null else -page,
+        .home => if (key.mods.ctrl) all else null,
+        .end => if (key.mods.ctrl) -all else null,
+        else => null,
+    };
+}
+
 fn copyPaneSelectionToSystem(allocator: std.mem.Allocator, mgr: *term_session.SessionManager, sel: SelectionState) bool {
     if (!sel.active) return false;
     const pane = mgr.paneById(sel.pane_id) orelse return false;
@@ -468,7 +491,7 @@ fn hitTestPaneCell(
             .pane_id = pane.id,
             .row = row,
             .col = col,
-            .abs_row = pane.emu.grid.ring_len + row,
+            .abs_row = pane.emu.grid.viewTopAbs() + row,
         };
     }
     return null;
@@ -580,7 +603,13 @@ fn executePaletteAction(
         .copy_selection => {
             if (!copyPaneSelectionToSystem(allocator, mgr, ui.selection)) {
                 if (mgr.paneById(mgr.mux.activePaneId())) |fpane| {
-                    const vp = fpane.emu.dumpViewportUtf8(allocator) catch return;
+                    const grid = &fpane.emu.grid;
+                    const top = grid.viewTopAbs();
+                    const vp = (if (grid.viewOffset() == 0) fpane.emu.dumpViewportUtf8(allocator) else grid.extractSelectionUtf8(
+                        allocator,
+                        .{ .abs_row = top, .col = 0 },
+                        .{ .abs_row = top + grid.rows - 1, .col = grid.cols - 1 },
+                    )) catch return;
                     defer allocator.free(vp);
                     window_mod.setClipboardText(allocator, vp) catch {};
                     window_mod.setPrimarySelectionText(allocator, vp) catch {};
@@ -593,7 +622,7 @@ fn executePaletteAction(
                 if (mgr.paneById(mgr.mux.activePaneId())) |fpane| {
                     const pasted = term_keyboard.encodePaste(allocator, clip, fpane.emu.modes) catch return;
                     defer allocator.free(pasted);
-                    mgr.sendInput(fpane.id, pasted) catch {};
+                    sendUserInput(mgr, fpane.id, pasted);
                 }
             }
         },
@@ -670,11 +699,14 @@ fn buildFrameBatch(
         const rows = @min(grid.rows, pane_layout.rect.h);
         const cols = @min(grid.cols, pane_layout.rect.w);
 
+        const view_offset = grid.viewOffset();
+        const view_top = grid.viewTopAbs();
         for (0..rows) |r| {
             const cy = px_rect.y + @as(i32, @intCast(r)) * cell_h;
-            const abs_row = grid.ring_len + r;
-            for (0..cols) |c| {
-                const cell = grid.cellAt(@intCast(r), @intCast(c));
+            const abs_row = view_top + r;
+            const line = grid.lineAtAbs(abs_row) orelse continue;
+            for (0..@min(cols, line.len)) |c| {
+                const cell = line[c];
                 if (cell.style.flags.wide_trail) continue;
                 const cx = px_rect.x + @as(i32, @intCast(c)) * cell_w;
                 var fg = resolveTermColor(cell.style.fg, ui.theme.fg, &ui.theme);
@@ -711,9 +743,20 @@ fn buildFrameBatch(
             }
         }
 
-        if (grid.cursor.visible and grid.cursor.row < rows and grid.cursor.col < cols) {
+        if (view_offset > 0) {
+            // Thumb on the right edge: where this view sits inside the history.
+            const total: i64 = @intCast(grid.totalLines());
+            const thumb_h: i32 = @intCast(@max(@as(i64, cell_h), @divTrunc(@as(i64, px_rect.h) * @as(i64, @intCast(rows)), total)));
+            const travel: i64 = @max(0, px_rect.h - thumb_h);
+            const thumb_y: i32 = @intCast(@divTrunc(travel * @as(i64, @intCast(view_top)), @as(i64, @intCast(grid.scrollbackLen()))));
+            const thumb_w: i32 = @max(4, @divTrunc(cell_w, 2));
+            try batch.pushSolid(allocator, .{ .x = px_rect.x + px_rect.w - thumb_w, .y = px_rect.y + thumb_y, .w = thumb_w, .h = thumb_h }, ui.theme.divider_focused);
+        }
+
+        const cursor_row = @as(usize, grid.cursor.row) + view_offset;
+        if (grid.cursor.visible and cursor_row < rows and grid.cursor.col < cols) {
             const cur_x = px_rect.x + @as(i32, grid.cursor.col) * cell_w;
-            const cur_y = px_rect.y + @as(i32, grid.cursor.row) * cell_h;
+            const cur_y = px_rect.y + @as(i32, @intCast(cursor_row)) * cell_h;
             const shape: ui_types.CursorShape = switch (grid.cursor.style) {
                 .block_blink, .block_steady => .block,
                 .underline_blink, .underline_steady => .underline,
@@ -1010,9 +1053,13 @@ pub fn main(init: std.process.Init) !void {
                     const is_plain_char = (key.key == .char) and !key.mods.ctrl and !key.mods.alt and !key.mods.super;
                     if (!is_plain_char) {
                         if (mgr.paneById(mgr.mux.activePaneId())) |fpane| {
-                            var seq_buf: [64]u8 = undefined;
-                            const seq = term_keyboard.encodeKey(mapUiKeyToTermKey(key), fpane.emu.modes, &seq_buf) catch "";
-                            if (seq.len > 0) mgr.sendInput(fpane.id, seq) catch {};
+                            if (scrollKeyDelta(key, &fpane.emu.grid)) |delta| {
+                                fpane.emu.grid.scrollView(delta);
+                            } else {
+                                var seq_buf: [64]u8 = undefined;
+                                const seq = term_keyboard.encodeKey(mapUiKeyToTermKey(key), fpane.emu.modes, &seq_buf) catch "";
+                                if (seq.len > 0) sendUserInput(&mgr, fpane.id, seq);
+                            }
                         }
                         needs_redraw = true;
                     }
@@ -1025,12 +1072,12 @@ pub fn main(init: std.process.Init) !void {
                             palette_state.pushChar(allocator, cp) catch {};
                         }
                     } else {
-                        mgr.sendInput(mgr.mux.activePaneId(), text) catch {};
+                        sendUserInput(&mgr, mgr.mux.activePaneId(), text);
                     }
                     needs_redraw = true;
                 },
                 .file_drop => |quoted_path| {
-                    mgr.sendInput(mgr.mux.activePaneId(), quoted_path) catch {};
+                    sendUserInput(&mgr, mgr.mux.activePaneId(), quoted_path);
                     needs_redraw = true;
                 },
                 .mouse => |m| {
@@ -1084,7 +1131,7 @@ pub fn main(init: std.process.Init) !void {
                             if (mgr.paneById(mgr.mux.activePaneId())) |fpane| {
                                 const pasted = term_keyboard.encodePaste(allocator, clip, fpane.emu.modes) catch continue;
                                 defer allocator.free(pasted);
-                                mgr.sendInput(fpane.id, pasted) catch {};
+                                sendUserInput(&mgr, fpane.id, pasted);
                             }
                         }
                         needs_redraw = true;
@@ -1188,7 +1235,12 @@ pub fn main(init: std.process.Init) !void {
                         if (ui.hud_open and cur_layout.hud_rect.contains(m.x_px, m.y_px)) {
                             hud_state.scroll(if (m.button == .wheel_up) -2 else 2);
                         } else if (mgr.paneById(mgr.mux.activePaneId())) |fpane| {
-                            if (fpane.emu.modes.mouse_tracking != .none) {
+                            if (m.mods.shift or fpane.emu.modes.mouse_tracking == .none) {
+                                // Scroll the pane under the pointer, focused or not.
+                                const hit = hitTestPaneCell(allocator, &mgr, &cur_layout, metrics, m.x_px, m.y_px);
+                                const target = if (hit) |h| mgr.paneById(h.pane_id) orelse fpane else fpane;
+                                target.emu.grid.scrollView(if (m.button == .wheel_up) wheel_lines else -wheel_lines);
+                            } else {
                                 var seq_buf: [64]u8 = undefined;
                                 const col: u16 = @intCast(@max(1, @divTrunc(m.x_px - cur_layout.content_rect.x, @max(1, @as(i32, metrics.width_px))) + 1));
                                 const row: u16 = @intCast(@max(1, @divTrunc(m.y_px - cur_layout.content_rect.y, @max(1, @as(i32, metrics.height_px))) + 1));

@@ -891,14 +891,124 @@ class BloqueM5(unittest.TestCase):
         )
 
 
+class AuditJournalAndProfile(unittest.TestCase):
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.base = Path(td.name).resolve()
+        self.ws = self.base / "ws"
+        self.ws.mkdir()
+        self.journal = self.base / "receipts.jsonl"
+
+    def entries(self):
+        invoke("--verify-receipts", str(self.journal))
+        return [json.loads(line) for line in self.journal.read_text().splitlines()]
+
+    def test_forked_contexts_are_recorded_and_sessions_continue_the_chain(self):
+        script = ("( echo in-subshell ); x=$(echo in-cmdsub); echo in-background & wait; "
+                  "{ echo in-pipe; } | cat; ( rm nope ) || true")
+        invoke("--receipts", str(self.journal), "-c", script)
+        first = self.entries()
+        argvs = [e["argv"] for e in first]
+        for word in ("in-subshell", "in-cmdsub", "in-background", "in-pipe"):
+            self.assertEqual(argvs.count(["echo", word]), 1, argvs)
+        self.assertIn(("deny", ["rm", "nope"]), [(e["decision"], e["argv"]) for e in first])
+        invoke("--receipts", str(self.journal), "-c", "echo second; exec true")
+        self.assertEqual([e["argv"] for e in self.entries()[len(first):]], [["echo", "second"], ["exec", "true"]])
+
+    def test_concurrent_sessions_share_a_journal(self):
+        procs = [subprocess.Popen([BIN, "--receipts", str(self.journal), "-c",
+                                   "for i in 1 2 3 4 5 6 7 8 9 10; do echo $i & done; wait"],
+                                  env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) for _ in range(4)]
+        for proc in procs:
+            _, err = proc.communicate(timeout=20)
+            self.assertEqual((proc.returncode, err), (0, b""))
+        self.assertEqual(sum(e["argv"][0] == "echo" for e in self.entries()), 40)
+
+    def test_receipts_never_append_to_an_unrelated_file(self):
+        for content in ("export A=1\n", '{"json": "but not a receipt"}\n', "no newline"):
+            self.journal.write_text(content)
+            res = invoke("--receipts", str(self.journal), "-c", "echo x", code=125)
+            self.assertIn(b"refusing to append receipts", res.stderr)
+            self.assertEqual(self.journal.read_text(), content)
+
+    def test_profile_cannot_name_paths_outside_the_workspace(self):
+        outside = self.base / "outside"
+        outside.mkdir()
+        (self.ws / "link").symlink_to(outside)
+        (self.ws / "journal-link").symlink_to(outside / "r.jsonl")
+        (self.ws / "out").mkdir()
+        prof = self.ws / ".izhyll.json"
+
+        def run(profile, *flags, code):
+            prof.write_text(json.dumps({"mode": "workspace_safe", **profile}))
+            return invoke(*flags, "--profile", str(prof), "-c", "echo ok", code=code, cwd=self.ws)
+
+        for bad in ({"allow_write": [str(outside)]}, {"allow_write": ["../outside"]}, {"allow_write": ["link"]},
+                    {"receipts": str(outside / "r.jsonl")}, {"receipts": "../r.jsonl"}, {"receipts": "link/r.jsonl"}):
+            with self.subTest(bad=bad):
+                self.assertIn(b"ProfileEscapesWorkspace", run(bad, code=125).stderr)
+        self.assertIn(b"CannotOpenReceiptFile", run({"receipts": "journal-link"}, code=2).stderr)
+        self.assertEqual(list(outside.iterdir()), [])
+
+        run({"allow_write": ["out"], "receipts": "out/r.jsonl"}, code=0)
+        self.assertTrue((self.ws / "out/r.jsonl").exists())
+        # The person at the CLI can still grant it.
+        run({"allow_write": [str(outside)]}, "-w", "--allow-write", str(outside), code=0)
+
+    def test_agent_timeout_kills_background_jobs(self):
+        pids = self.ws / "pids"
+        # One plain job, and one that opened its own session under a live parent.
+        inner = (f"sleep 60 & echo $! >> '{pids}'; "
+                 f"sh -c 'setsid sleep 60 & echo $! >> \"$1\"; sleep 60' sh '{pids}'")
+        request = {"v": 1, "id": "t", "action": "exec_shell", "command": inner, "timeout_ms": 700}
+        res = invoke("--workspace", str(self.ws), "--receipts", str(self.journal), "--agent",
+                     data=json.dumps(request).encode() + b"\n", cwd=self.ws)
+        self.assertTrue(json.loads(res.stdout)["timed_out"])
+        self.assertEqual(len(self.entries()), 1)
+        found = [int(p) for p in pids.read_text().split()]
+        self.assertEqual(len(found), 2)
+        for pid in found:
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and self.alive(pid):
+                time.sleep(0.02)
+            self.assertFalse(self.alive(pid), pid)
+
+    @staticmethod
+    def alive(pid):
+        try:
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] not in "ZX"
+        except (FileNotFoundError, ProcessLookupError):
+            return False
+
+
 class Terminal(unittest.TestCase):
     def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.home = Path(td.name).resolve()
+        (self.home / "src").mkdir()
+        self.start()
+        self.addCleanup(self.finish)
+
+    def start(self):
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
-            os.chdir(ROOT)
-            os.execve(BIN, [str(BIN)], ENV)
-        self.addCleanup(self.finish)
+            os.chdir(self.home)
+            os.execve(BIN, [str(BIN)], {**ENV, "HOME": str(self.home)})
         self.read_until(b"] > ")
+
+    def test_readonly_history_survives_the_session(self):
+        os.write(self.fd, b"echo recuerda\n")
+        self.read_until(b"] > ")
+        os.write(self.fd, b"echo x > nope.txt\n")
+        self.assertIn(b"redirect_denied_in_readonly", self.read_until(b"!126 > "))
+        self.finish()
+        self.start()
+        os.write(self.fd, b"history\n")
+        self.assertIn(b"echo recuerda", self.read_until(b"] > "))
+        history = self.home / ".local/share/izhyll/history"
+        self.assertEqual(history.stat().st_mode & 0o777, 0o600)
 
     def finish(self):
         os.close(self.fd)

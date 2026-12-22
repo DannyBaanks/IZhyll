@@ -35,7 +35,7 @@ A Linux shell and structured agent runtime written in Zig 0.16 with three indepe
 
 **01 &middot; Three independent layers**
 
-IZhyll removes implicit word-splitting and variable globbing by design (Layer 1), evaluates provenance-aware safety policy before `fork`/`open` (Layer 2), and applies an irreversible Linux Landlock ABI 3+ ruleset inherited by every child process (Layer 3). Even if a subprocess spawns `/bin/bash` or `python3`, the kernel returns `EACCES` outside the workspace.
+IZhyll removes implicit word-splitting and variable globbing by design (Layer 1), evaluates provenance-aware safety policy before `fork`/`open` (Layer 2), and applies an irreversible Linux Landlock ABI 3+ ruleset inherited by every child process (Layer 3). Even if a subprocess spawns `/bin/bash` or `python3`, the kernel returns `EACCES` when that process writes or deletes outside the workspace. (Requests to services already running outside the sandbox are not covered: see [limits](#threat-model--limits).)
 
 </td>
 <td width="33.3%" valign="top">
@@ -79,7 +79,7 @@ Every safety claim is checked against real GNU Bash and an independent SHA-256 f
 
 In December 2026, two different frontier coding models — **Opus 5.5** (`CLAUDE-INCIDENT-20261217-001`) and three parallel **Sonnet 5.5** workers (`CLAUDE-INCIDENT-20261219-002`) — independently ran unquoted `rm -rf` on a `$PWD`-derived path inside a directory whose parent contained a space (`ISyCo Git/ZiGit*`). Bash word-split the unquoted variable into `/workspace/ISyCo` and `Git/ZiGit*`, wiping the sibling repository twice in 48 hours.
 
-Prompt rules fail under context pressure, and regex hooks bolted onto Bash can always be bypassed by generated helper scripts, `python3 -c 'shutil.rmtree(...)'`, or quoting edge cases. **IZhyll enforces safety in the shell semantics and in the Linux kernel itself.**
+Prompt rules fail under context pressure, and regex hooks bolted onto Bash can always be bypassed by generated helper scripts, `python3 -c 'shutil.rmtree(...)'`, or quoting edge cases. **IZhyll enforces filesystem safety in the shell semantics and, for every process it starts, in the Linux kernel itself.**
 
 | Failure vector | GNU Bash | Bash + regex hook | **IZhyll** |
 |---|---|---|---|
@@ -136,15 +136,15 @@ Additional flags:
 - `--allow-write DIR` (repeatable): add extra writable roots (directories or single files/char devices such as `/dev/ptmx`).
 - `--safe-delete`: route approved `rm`/`unlink` targets inside `workspace_dev` to `.izhyll-trash/` (256 entries / 64 MiB cap) so `undo` / `restore` recovers them. Covers pipelines, subshells, wrappers (`command`, `env`, `timeout`, ...) and agent `exec_argv`; `find -delete`, `find -exec rm` and `xargs rm` are denied. **Not covered:** deletions made inside another program (`/bin/sh -c 'rm x'`, `python3`, `git clean`), `shred` and `truncate`.
 - `--allow-home-workspace`: `workspace_dev` (including `--claude`/`--codex`/`--agy`) refuses `$HOME` or a parent of it with exit `125`; this flag overrides that.
-- `--profile .izhyll.json`: load a declarative workspace policy with **monotonic tightening** (a repo profile can never weaken an explicit CLI mode).
-- `--receipts PATH`: open an append-only `O_CLOEXEC` SHA-256 hash-chained JSONL log *before* Landlock activates (auto-redacting `*_KEY=`, `*_TOKEN=`, `*_SECRET=`, and `Bearer ...`).
+- `--profile .izhyll.json`: load a declarative workspace policy with **monotonic tightening** (a repo profile can never weaken an explicit CLI mode, and its `allow_write` and `receipts` paths must stay inside the workspace, symlinks resolved; only CLI flags can grant paths elsewhere).
+- `--receipts PATH`: open an append-only `O_CLOEXEC` SHA-256 hash-chained JSONL log *before* Landlock activates (auto-redacting `*_KEY=`, `*_TOKEN=`, `*_SECRET=`, and `Bearer ...`). Commands inside `( )`, `$( )`, pipelines and `&` are recorded too, several sessions can share one file, and an existing file that does not end in a valid entry is refused. Redirect targets are not part of an entry, and `exec` is logged before it runs, with exit code 0.
 
 ## Architecture
 
 <img src="docs/assets/architecture.png" alt="IZhyll dual-entry architecture with 3 safety layers" width="100%">
 
 - **Shell engine (`izhyll`)**: pipelines (`|`, `!`, `&&`, `||`, `;`, `&`), redirections (`<`, `<<`, `<<-`, `<<<`, `>`, `>>`, `2>`, `2>>`, `2>&1`), local &amp; per-command assignments, parameter expansions (`${VAR:-def}`, `${VAR:+alt}`, `${#VAR}`, `${VAR#pre}`, `${VAR%suf}`, `$?`, `$$`, `$!`, `$#`, `$0..$9`, non-splitting `"$@"`/`"$*"`), checked integer arithmetic (`$((...))`), Landlock-inheriting `$(...)`, fail-closed provenance globs (`*.zig`), full control flow (`if`/`elif`/`else`/`fi`, `for`, `while`/`until`, `case`, `{ ...; }`, `( ... )` subshells, functions with `local`/`shift`/`return`/`break`/`continue`, `test`/`[ ]`, `[[ ... ]]` with glob `==` and linear-time Thompson-NFA `=~` + `BASH_REMATCH`), `source`/`.`, `eval`, `exec`, `read [-r -p -n]`, `printf`, `type`, `command`, `set -e/-u/-o pipefail/--`, POSIX job control (`&`, `jobs`, `fg`, `bg`, `wait`, `kill`), `alias`/`unalias`, `trap` (`EXIT`/`ERR`/signals), and secret-redacting persistent history + auto-quoting completion (`~/.local/share/izhyll/history`).
-- **Native GPU terminal (`izhyll-console`)**: separate `zig build console` binary (**4.86 MiB** `ReleaseSafe`, SDL2 + OpenGL 3.3 Core + FreeType2 + Fontconfig + HarfBuzz) with a full VT500/xterm/DEC-`?2026`/Kitty Keyboard engine, Linux PTY + `epoll` multiplexer, binary splits with per-pane Landlock isolation, customizable **Zero-Top-Tabs** chrome (`sidebar_left`/`sidebar_right`/`bottom`/`hidden` zen mode, hot-reloaded from `~/.config/izhyll/ui.json`, 5 themes including `nebius`), fuzzy Command Palette (`Ctrl+Shift+P`), live Agent HUD (`Ctrl+Shift+A`) streaming SHA-256 receipts &amp; 1-click safe-trash `undo`, OSC 52 clipboard, OSC 9/777 desktop notifications, and Ubuntu/GNOME `.desktop` + `.deb` packaging (`ops/desktop_integration.py`, `ops/package_deb.py`).
+- **Native GPU terminal (`izhyll-console`)**: separate `zig build console` binary (**4.86 MiB** `ReleaseSafe`, SDL2 + OpenGL 3.3 Core + FreeType2 + Fontconfig + HarfBuzz) with a full VT500/xterm/DEC-`?2026`/Kitty Keyboard engine, Linux PTY + `epoll` multiplexer, binary splits with per-pane Landlock isolation, customizable **Zero-Top-Tabs** chrome (`sidebar_left`/`sidebar_right`/`bottom`/`hidden` zen mode, hot-reloaded from `~/.config/izhyll/ui.json`, 5 themes including `nebius`), fuzzy Command Palette (`Ctrl+Shift+P`), scrollback (wheel, `Shift+PageUp`/`PageDown`, `Ctrl+Shift+Home`/`End`), live Agent HUD (`Ctrl+Shift+A`) streaming SHA-256 receipts &amp; 1-click safe-trash `undo`, OSC 52 clipboard, OSC 9/777 desktop notifications, and Ubuntu/GNOME `.desktop` + `.deb` packaging (`ops/desktop_integration.py`, `ops/package_deb.py`).
 - **Bounded recovery (`src/trash.zig`)**: `trash`, `undo`/`restore`, `trash-list`, `trash-purge` with SHA-256 manifests and strict symlink safety (never follows symlinks outside workspace).
 - **Native dataflow (`src/dataflow.zig`)**: `df from-csv | to-csv | to-table | where | select | sort-by | group-count | stats` in pure Zig with zero filesystem I/O.
 
@@ -191,7 +191,7 @@ Latest full **`v1.0.0`** `ReleaseSafe -Dcpu=baseline` run (Linux x86_64, Landloc
 
 ## Threat model &amp; limits
 
-IZhyll is a Linux Landlock filesystem-confinement shell and agent runtime, **not** a full VM or network sandbox. It does **not** isolate network sockets, IPC, or read access to readable host files, and it is **not** intended as a system login shell. See [`SECURITY.md`](SECURITY.md) for the complete threat model and [`GUIA.md`](GUIA.md) for the Spanish user guide.
+IZhyll is a Linux Landlock filesystem-confinement shell and agent runtime, **not** a full VM or network sandbox. It does **not** isolate network sockets, IPC, or read access to readable host files. In particular, **a service running outside the sandbox can write or delete on behalf of a sandboxed command**: `systemd-run --user`, Docker/Podman daemons, D-Bus services, an existing `tmux` server or a local HTTP API. It stops accidental deletions, not a program that sets out to escape, and it is **not** intended as a system login shell. See [`SECURITY.md`](SECURITY.md) for the complete threat model and [`GUIA.md`](GUIA.md) for the Spanish user guide.
 
 ## License
 

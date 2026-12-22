@@ -19,6 +19,17 @@ Landlock ABI 3+ is a **filesystem-access LSM**, not a full VM or container:
 - **Not a substitute for VM/container isolation** against actively adversarial untrusted binaries that exfiltrate readable files over the network. Pair IZhyll with network namespaces / containers / VMs when running untrusted code.
 - **Linux kernel requirement:** IZhyll refuses to start on kernels without Landlock ABI 3 or newer (fail-closed, exit `125`).
 
+## Known gap: services outside the sandbox
+
+Landlock restricts IZhyll and its descendants. A process that was already running is not a descendant, so if a sandboxed command can reach its socket, that service acts with its own permissions. Examples: `systemd-run --user` / `systemctl --user`, the Docker or Podman daemon, D-Bus services, an existing `tmux` or `screen` server, `at`/`cron` spools, and local HTTP or MCP servers that write files. Neither the policy layer nor the receipts see what such a service does.
+
+If an agent must not have that route, run it as another user, or in a container or VM without those sockets.
+
+## Receipts and agent timeouts: limits
+
+- The receipt chain detects edits, deletions in the middle and reordering. It does not detect removal of the newest entries, nor a full rewrite by someone who can write the file: keep it **outside** the workspace.
+- `--agent` timeouts kill the call's whole session and the descendants still linked to it. A daemon that opened its own session **and** whose parent already exited is not tracked. Background jobs of a call that finished in time are left running on purpose.
+
 ## Reporting a vulnerability
 
 If you find a policy bypass, Landlock confinement escape, receipt chain forgery, or safe-trash escape, please open a private security advisory on GitHub (or an issue with a minimal disposable `/tmp` reproducer — never run destructive reproducers against real directories).

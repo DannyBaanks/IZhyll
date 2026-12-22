@@ -23,6 +23,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -81,10 +82,12 @@ def bench_vt_throughput(size_mib: int = 10) -> dict:
 
 
 def bench_pty_latency(iterations: int = 50) -> dict:
+    # Interactive shells save history: do not write it into the repository.
+    home = tempfile.TemporaryDirectory(prefix="izhyll_bench_home_")
     master, slave = pty.openpty()
     env = {
         "PATH": "/usr/bin:/bin",
-        "HOME": str(ROOT),
+        "HOME": home.name,
         "TERM": "xterm-256color",
         "LC_ALL": "C.UTF-8",
         "INPUTRC": "/dev/null",

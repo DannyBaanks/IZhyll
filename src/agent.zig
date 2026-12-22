@@ -4,7 +4,7 @@
 //! argv, zero shell parsing), and `exec_shell` (delegated to an injected IZhyll
 //! evaluator callback). Every execution inherits the active Linux Landlock
 //! sandbox, evaluates `policy.evaluateCommand` before fork, enforces bounded
-//! timeouts (killing the child process group on expiry) and output caps, and
+//! timeouts (killing the child's whole session on expiry) and output caps, and
 //! appends a tamper-evident SHA-256 receipt when configured.
 //!
 //! Built directly on `std.os.linux` with no `@cImport` so `zig test src/agent.zig -j1`
@@ -122,7 +122,7 @@ fn recordReceipt(
     exit_code: u8,
 ) !?[]u8 {
     const chain = cfg.receipts orelse return null;
-    const line = try chain.recordLine(allocator, .{
+    const input = receipt.RecordInput{
         .timestamp_ms = nowMillis(),
         .mode = cfg.scope.mode,
         .cwd = cwd,
@@ -130,11 +130,17 @@ fn recordReceipt(
         .decision = decision,
         .reason = reason,
         .exit_code = exit_code,
-    });
-    defer allocator.free(line);
+    };
     if (cfg.receipt_fd) |fd| {
-        writeAll(fd, line);
-        writeAll(fd, "\n");
+        chain.append(allocator, fd, input) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            // No hash in the response: the caller must see that nothing was recorded.
+            const msg = "izhyll: warning: agent call not recorded in receipts\n";
+            writeAll(2, msg);
+            return null;
+        };
+    } else {
+        allocator.free(try chain.recordLine(allocator, input));
     }
     return try allocator.dupe(u8, &chain.last_hash);
 }
@@ -184,6 +190,97 @@ fn reapChild(pid: linux.pid_t) u8 {
         if (e == .INTR) continue;
         if (e != .SUCCESS) return 127;
         return decodeWaitStatus(status);
+    }
+}
+
+const ProcStat = struct { pid: linux.pid_t, ppid: linux.pid_t, session: linux.pid_t, dead: bool };
+
+fn readProcStat(pid: linux.pid_t) ?ProcStat {
+    var path_buf: [32]u8 = undefined;
+    const path = std.fmt.bufPrintZ(&path_buf, "/proc/{d}/stat", .{pid}) catch return null;
+    const open_rc = linux.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(open_rc) != .SUCCESS) return null;
+    const fd: i32 = @intCast(open_rc);
+    defer _ = linux.close(fd);
+    var buf: [512]u8 = undefined;
+    const n = linux.read(fd, &buf, buf.len);
+    if (linux.errno(n) != .SUCCESS) return null;
+    // "pid (comm) state ppid pgrp session ..."; comm may itself contain ')'.
+    const close_paren = std.mem.lastIndexOfScalar(u8, buf[0..n], ')') orelse return null;
+    var it = std.mem.tokenizeScalar(u8, buf[close_paren + 1 .. n], ' ');
+    const state = it.next() orelse return null;
+    const ppid = std.fmt.parseInt(linux.pid_t, it.next() orelse return null, 10) catch return null;
+    _ = it.next() orelse return null;
+    const session = std.fmt.parseInt(linux.pid_t, it.next() orelse return null, 10) catch return null;
+    return .{ .pid = pid, .ppid = ppid, .session = session, .dead = state[0] == 'Z' or state[0] == 'X' };
+}
+
+fn listProcesses(allocator: Allocator) ![]ProcStat {
+    var out: std.ArrayList(ProcStat) = .empty;
+    errdefer out.deinit(allocator);
+    const open_rc = linux.open("/proc", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(open_rc) != .SUCCESS) return error.ProcUnavailable;
+    const fd: i32 = @intCast(open_rc);
+    defer _ = linux.close(fd);
+    var buf: [8192]u8 align(@alignOf(linux.dirent64)) = undefined;
+    while (true) {
+        const n = linux.getdents64(fd, &buf, buf.len);
+        if (linux.errno(n) != .SUCCESS) return error.ProcUnavailable;
+        if (n == 0) break;
+        var off: usize = 0;
+        while (off < n) {
+            const ent: *align(1) const linux.dirent64 = @ptrCast(&buf[off]);
+            const name_ptr: [*:0]const u8 = @ptrCast(&buf[off + @offsetOf(linux.dirent64, "name")]);
+            off += ent.reclen;
+            const pid = std.fmt.parseInt(linux.pid_t, std.mem.span(name_ptr), 10) catch continue;
+            if (readProcStat(pid)) |st| try out.append(allocator, st);
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// Kills everything a timed-out call left running: background jobs have their
+/// own process group but share the call's session, and descendants of those are
+/// followed even if they opened a new session. Call before reaping `leader`,
+/// so its pid (= session id) cannot have been reused.
+fn killSession(allocator: Allocator, leader: linux.pid_t) void {
+    defer {
+        _ = linux.kill(-leader, linux.SIG.KILL);
+        _ = linux.kill(leader, linux.SIG.KILL);
+    }
+    // Freeze first: killing a parent before the scan would orphan its children
+    // and lose the link to those that opened their own session.
+    _ = linux.kill(-leader, linux.SIG.STOP);
+    // Rescan until quiet: a process may fork between the scan and its signal.
+    for (0..50) |_| {
+        const procs = listProcesses(allocator) catch return;
+        defer allocator.free(procs);
+        const doomed = allocator.alloc(bool, procs.len) catch return;
+        defer allocator.free(doomed);
+        for (procs, doomed) |p, *d| d.* = p.session == leader or p.pid == leader;
+        var grew = true;
+        while (grew) {
+            grew = false;
+            for (procs, doomed) |p, *d| {
+                if (d.*) continue;
+                for (procs, doomed) |parent, parent_doomed| {
+                    if (parent_doomed and parent.pid == p.ppid) {
+                        d.* = true;
+                        grew = true;
+                        break;
+                    }
+                }
+            }
+        }
+        var live = false;
+        for (procs, doomed) |p, d| {
+            if (!d or p.dead) continue;
+            live = true;
+            _ = linux.kill(p.pid, linux.SIG.KILL);
+        }
+        if (!live) return;
+        var ts = linux.timespec{ .sec = 0, .nsec = 2_000_000 };
+        _ = linux.nanosleep(&ts, null);
     }
 }
 
@@ -273,8 +370,9 @@ fn spawnAndCapture(
 
     const pid: linux.pid_t = @intCast(pid_rc);
     if (pid == 0) {
-        // Put child in its own process group so timeout kills the whole tree.
-        _ = linux.setpgid(0, 0);
+        // Own session (and group): background jobs change group, not session,
+        // so a timeout can still find and kill all of them.
+        _ = linux.setsid();
         _ = linux.close(out_pipe[0]);
         _ = linux.close(err_pipe[0]);
         // Redirect stdin to /dev/null so child never consumes the JSONL protocol stream!
@@ -309,8 +407,6 @@ fn spawnAndCapture(
         }
     }
 
-    // Parent: ensure pgid is set in case we race before child's setpgid.
-    _ = linux.setpgid(pid, pid);
     _ = linux.close(out_pipe[1]);
     _ = linux.close(err_pipe[1]);
     setNonBlocking(out_pipe[0]);
@@ -333,7 +429,7 @@ fn spawnAndCapture(
         const remaining = deadline - now;
         if (remaining <= 0) {
             timed_out = true;
-            _ = linux.kill(-pid, linux.SIG.KILL);
+            killSession(allocator, pid);
             break;
         }
 
@@ -397,7 +493,7 @@ fn spawnAndCapture(
             }
             if (monoMillis() >= deadline) {
                 timed_out = true;
-                _ = linux.kill(-pid, linux.SIG.KILL);
+                killSession(allocator, pid);
                 _ = reapChild(pid);
                 exit_code = 124;
                 break;

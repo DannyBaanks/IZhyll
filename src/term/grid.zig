@@ -36,6 +36,8 @@ pub const Grid = struct {
     scrollback: []Line,
     ring_start: usize = 0,
     ring_len: usize = 0,
+    /// Lines the user scrolled back from the live screen; see `viewOffset`.
+    view_offset: usize = 0,
     alt_saved_cursor: contracts.CursorState = .{},
 
     pub fn init(allocator: std.mem.Allocator, cols: u16, rows: u16, max_scrollback: u32) !Grid {
@@ -112,6 +114,25 @@ pub const Grid = struct {
         return self.scrollbackLen() + self.rows;
     }
 
+    /// The alternate screen has no history, so it always shows live content.
+    pub fn viewOffset(self: *const Grid) usize {
+        return @min(self.view_offset, self.scrollbackLen());
+    }
+
+    /// Absolute row shown at the top of the pane.
+    pub fn viewTopAbs(self: *const Grid) usize {
+        return self.scrollbackLen() - self.viewOffset();
+    }
+
+    /// Positive `delta` moves towards older lines.
+    pub fn scrollView(self: *Grid, delta: isize) void {
+        const current = self.viewOffset();
+        self.view_offset = if (delta >= 0)
+            @min(current +| @abs(delta), self.scrollbackLen())
+        else
+            current -| @abs(delta);
+    }
+
     pub fn cellAt(self: *const Grid, row: u16, col: u16) contracts.Cell {
         if (row >= self.rows or col >= self.cols) return contracts.Cell.blank;
         return self.activeLinesConst()[row].cells[col];
@@ -129,11 +150,12 @@ pub const Grid = struct {
     }
 
     fn lineAtAbsMut(self: *Grid, abs_row: usize) ?*Line {
-        if (abs_row < self.ring_len) {
+        const ring_len = self.scrollbackLen();
+        if (abs_row < ring_len) {
             const slot = (self.ring_start + abs_row) % self.scrollback.len;
             return &self.scrollback[slot];
         }
-        const row = abs_row - self.ring_len;
+        const row = abs_row - ring_len;
         if (row >= self.rows) return null;
         return &self.activeLines()[row];
     }
@@ -291,6 +313,7 @@ pub const Grid = struct {
     fn clearScrollback(self: *Grid) void {
         self.ring_start = 0;
         self.ring_len = 0;
+        self.view_offset = 0;
         for (self.scrollback) |*line| self.clearLine(line);
     }
 
@@ -338,6 +361,8 @@ pub const Grid = struct {
                     self.ring_start = (self.ring_start + 1) % self.scrollback.len;
                 }
                 std.mem.swap(Line, &first, &self.scrollback[slot]);
+                // Keep the lines being read in place while output continues.
+                if (self.view_offset > 0) self.view_offset = @min(self.view_offset + 1, self.ring_len);
             }
             var row = top;
             while (row < bottom) : (row += 1) lines[row] = lines[row + 1];
@@ -474,7 +499,7 @@ pub const Grid = struct {
     pub fn dumpViewportUtf8(self: *const Grid, allocator: std.mem.Allocator) ![]u8 {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
-        const first = self.ring_len;
+        const first = self.scrollbackLen();
         for (0..self.rows) |r| {
             const cells = self.rowCells(first + r).?;
             var end = cells.len;
@@ -524,11 +549,12 @@ pub const Grid = struct {
     }
 
     fn lineAtAbsMutConst(self: *const Grid, abs_row: usize) ?*const Line {
-        if (abs_row < self.ring_len) {
+        const ring_len = self.scrollbackLen();
+        if (abs_row < ring_len) {
             const slot = (self.ring_start + abs_row) % self.scrollback.len;
             return &self.scrollback[slot];
         }
-        const row = abs_row - self.ring_len;
+        const row = abs_row - ring_len;
         if (row >= self.rows) return null;
         return &self.activeLinesConst()[row];
     }
@@ -647,6 +673,7 @@ pub const Grid = struct {
         self.scrollback = new_ring;
         self.ring_start = new_ring_start;
         self.ring_len = new_ring_len;
+        self.view_offset = @min(self.view_offset, new_ring_len);
         self.cols = nc;
         self.rows = nr;
         self.cursor = new_cursor;
@@ -818,6 +845,47 @@ test "DECSTBM scroll region preserves header and footer rows" {
     const dump = try g.dumpViewportUtf8(testing.allocator);
     defer testing.allocator.free(dump);
     try testing.expectEqualStrings("HDR\nR2\nR3\nR4\nFTR", dump);
+}
+
+fn testLine(g: *Grid, text: []const u8) !void {
+    for (text) |ch| try g.putChar(ch, 1, true);
+    g.carriageReturn();
+    try g.lineFeed();
+}
+
+test "scrolled view stays on its lines during output and is clamped" {
+    var g = try Grid.init(testing.allocator, 4, 2, 5);
+    defer g.deinit();
+    for ([_][]const u8{ "a", "b", "c", "d" }) |t| try testLine(&g, t);
+    try testing.expectEqual(@as(usize, 3), g.scrollbackLen());
+    g.scrollView(2);
+    try testing.expectEqual(@as(u21, 'b'), g.lineAtAbs(g.viewTopAbs()).?[0].codepoint);
+    try testLine(&g, "e");
+    try testLine(&g, "f");
+    try testing.expectEqual(@as(u21, 'b'), g.lineAtAbs(g.viewTopAbs()).?[0].codepoint);
+    g.scrollView(100);
+    try testing.expectEqual(@as(usize, 0), g.viewTopAbs());
+    g.scrollView(-100);
+    try testing.expectEqual(@as(usize, 0), g.viewOffset());
+}
+
+test "alternate screen with history can be dumped and selected" {
+    var g = try Grid.init(testing.allocator, 4, 2, 5);
+    defer g.deinit();
+    for ([_][]const u8{ "a", "b", "c", "d" }) |t| try testLine(&g, t);
+    g.scrollView(2);
+    try g.enterAltScreen();
+    g.eraseInDisplay(2);
+    g.setCursor(0, 0);
+    try g.putChar('X', 1, true);
+    try testing.expectEqual(@as(usize, 0), g.viewOffset());
+    const dump = try g.dumpViewportUtf8(testing.allocator);
+    defer testing.allocator.free(dump);
+    try testing.expectEqualStrings("X\n", dump);
+    const top = g.viewTopAbs();
+    const sel = try g.extractSelectionUtf8(testing.allocator, .{ .abs_row = top, .col = 0 }, .{ .abs_row = top, .col = 0 });
+    defer testing.allocator.free(sel);
+    try testing.expectEqualStrings("X", sel);
 }
 
 test "alternate screen isolates scrollback and restores primary" {

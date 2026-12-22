@@ -237,8 +237,13 @@ class _PtySession:
         self.close()
 
 
+# Interactive shells save history: keep test commands out of the user's file.
+_TEST_HOME = tempfile.TemporaryDirectory(prefix="izhyll_parity_home_")
+
+
 def _base_env(**overrides: str) -> dict[str, str]:
     env = os.environ.copy()
+    env["HOME"] = _TEST_HOME.name
     env["TERM"] = "xterm-256color"
     env.setdefault("LANG", "C.UTF-8")
     env.update(overrides)

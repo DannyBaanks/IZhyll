@@ -14,7 +14,7 @@ jobs:
       - name: Install system dependencies (readline + Zig 0.16.0)
         run: |
           sudo apt-get update
-          sudo apt-get install -y libreadline-dev curl xz-utils libsdl2-dev libgl-dev libfontconfig-dev libfreetype-dev libharfbuzz-dev xvfb mesa-utils libgl1-mesa-dri tmux htop
+          sudo apt-get install -y libreadline-dev curl xz-utils libsdl2-dev libgl-dev libfontconfig-dev libfreetype-dev libharfbuzz-dev xvfb mesa-utils libgl1-mesa-dri tmux htop xdotool imagemagick
           curl -fsSL https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz -o /tmp/zig.tar.xz
           mkdir -p "$HOME/.local/opt"
           tar -xf /tmp/zig.tar.xz -C "$HOME/.local/opt"
@@ -50,6 +50,7 @@ jobs:
       - name: Headless OpenGL 3.3 Core console, Zero-Top-Tabs HUD & TUI parity suite
         run: |
           IZHYLL_BIN="$PWD/zig-out/bin/izhyll" python3 -I tests/ui_smoke.py -v
+          IZHYLL_BIN="$PWD/zig-out/bin/izhyll" python3 -I tests/ui_scrollback.py -v
           IZHYLL_BIN="$PWD/zig-out/bin/izhyll" python3 -I tests/ui_hud_test.py -v
           IZHYLL_BIN="$PWD/zig-out/bin/izhyll" python3 -I tests/tui_parity.py -v
           python3 -I ops/desktop_integration.py --self-test

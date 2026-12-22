@@ -102,3 +102,13 @@ Audit of `bafee97`. Regressions live in `tests/shell.py`, `tests/ui_smoke.py` an
 - `set -e` stops `for`/`while` loops and keeps the failing status.
 - `SessionManager.pump` drains a bounded amount per pane, so continuous output no longer freezes the console.
 - The fuzzer used the workspace as `$HOME`; it now uses a separate one and treats a startup refusal as an error.
+
+Second batch, same audit. Regressions in `tests/shell.py` (`AuditJournalAndProfile`, `Terminal`), `tests/ui_scrollback.py` and the Zig unit tests.
+
+- Profiles can only name `allow_write`/`receipts` paths inside the workspace.
+- Receipts cover subshells, `$()`, compound pipelines, `&` and `exec`; sessions and panes can share one journal (POSIX record lock, chain resumed from the last entry). Files that are not journals are refused.
+- Agent timeouts kill the call's session, not only its first process group.
+- Interactive history is opened before Landlock, so it persists in every mode.
+- The console shows its scrollback. Copying from the alternate screen with history present no longer hits a null unwrap.
+- README/SECURITY state that services outside the sandbox are not confined. Documentation only; no escape was executed.
+- Zig 0.16 `std.os.linux.F.SETLK` has the wrong value on x86_64 (`@sizeOf(usize) == 64`); `src/receipt.zig` defines its own.
