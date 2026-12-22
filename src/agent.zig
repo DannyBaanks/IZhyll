@@ -27,11 +27,16 @@ pub const max_request_line_bytes: usize = 256 * 1024;
 
 pub const ShellRunner = *const fn (ctx: *anyopaque, command: []const u8) u8;
 
+/// Moves the targets of an `rm`/`unlink` argv to the safe-trash.
+pub const TrashRunner = *const fn (ctx: *anyopaque, argv: []const [:0]const u8) u8;
+
 pub const Config = struct {
     scope: policy.WorkspaceScope = .{},
     cwd: []const u8 = "/",
     shell_runner: ?ShellRunner = null,
     shell_ctx: ?*anyopaque = null,
+    /// Shares `shell_ctx`; required when `scope.safe_delete` is set.
+    trash_runner: ?TrashRunner = null,
     receipts: ?*receipt.Chain = null,
     receipt_fd: ?i32 = null,
 };
@@ -227,6 +232,12 @@ const ChildExec = union(enum) {
         envp: [*:null]const ?[*:0]const u8,
         cwd_z: [:0]const u8,
     },
+    trash: struct {
+        runner: TrashRunner,
+        ctx: *anyopaque,
+        argv: []const [:0]const u8,
+        cwd_z: [:0]const u8,
+    },
     shell: struct {
         runner: ShellRunner,
         ctx: *anyopaque,
@@ -285,6 +296,10 @@ fn spawnAndCapture(
                 if (linux.errno(linux.chdir(spec.cwd_z.ptr)) != .SUCCESS) linux.exit(126);
                 _ = linux.execve(spec.path_z.ptr, spec.argv_ptrs.ptr, spec.envp);
                 linux.exit(127);
+            },
+            .trash => |spec| {
+                if (linux.errno(linux.chdir(spec.cwd_z.ptr)) != .SUCCESS) linux.exit(126);
+                linux.exit(spec.runner(spec.ctx, spec.argv));
             },
             .shell => |spec| {
                 if (linux.errno(linux.chdir(spec.cwd_z.ptr)) != .SUCCESS) linux.exit(126);
@@ -562,6 +577,11 @@ fn handleExecArgv(allocator: Allocator, cfg: *Config, id: []const u8, req: Reque
         });
     }
 
+    const trash_idx = policy.safeDeleteIndex(cfg.scope, plan.argv);
+    if (trash_idx != null and (cfg.trash_runner == null or cfg.shell_ctx == null)) {
+        return errorJson(allocator, id, "exec_argv", "trash_runner_unavailable");
+    }
+
     var proc_env = try loadProcessEnv(allocator);
     defer proc_env.deinit(allocator);
 
@@ -600,12 +620,18 @@ fn handleExecArgv(allocator: Allocator, cfg: *Config, id: []const u8, req: Reque
     const timeout_ms = @min(req.timeout_ms orelse default_timeout_ms, max_timeout_ms);
     const max_bytes = @min(req.max_output_bytes orelse default_max_output_bytes, max_allowed_output_bytes);
 
-    const cap = try spawnAndCapture(allocator, .{ .argv = .{
+    const exec_spec: ChildExec = if (trash_idx) |idx| .{ .trash = .{
+        .runner = cfg.trash_runner.?,
+        .ctx = cfg.shell_ctx.?,
+        .argv = arg_zs[idx..],
+        .cwd_z = cwd_z,
+    } } else .{ .argv = .{
         .path_z = exe_path,
         .argv_ptrs = argv_ptrs,
         .envp = envp,
         .cwd_z = cwd_z,
-    } }, @max(timeout_ms, 1), max_bytes);
+    } };
+    const cap = try spawnAndCapture(allocator, exec_spec, @max(timeout_ms, 1), max_bytes);
     defer allocator.free(cap.stdout);
     defer allocator.free(cap.stderr);
 

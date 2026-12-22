@@ -91,3 +91,14 @@ Bubblewrap isolated workers (`qwen4-35b-a3b`, `spur-glm-5-3`); added SSE `reason
 
 - Added reproducible benchmarks (`tests/bench_console.py`, hashed evidence in `evidence/console-v1/`) and Debian `.deb` packager (`ops/package_deb.py`), updated CI to run full headless OpenGL/HUD/TUI/deb gates.
 - **`v1.0.0` `ReleaseSafe -Dcpu=baseline` verified:** `izhyll` (`6.59 MiB`, `df9579a58a0e`), `izhyll-console` (`4.86 MiB`, `135a11aaca83`), `.deb` (`2.40 MiB`), `35.86 MiB/s` VT throughput, `0.259 ms` p50 PTY latency, `4.06 MiB` idle shell RSS, `226/226` Zig tests, `32/32` shell E2E, `9/9` console/HUD/TUI parity, `200/200` Fuzzer Deletista (`0` escapes).
+
+## Audit fixes (2026-12-21)
+
+Audit of `bafee97`. Regressions live in `tests/shell.py`, `tests/ui_smoke.py` and the Zig unit tests.
+
+- `workspace_dev` and the agent presets refuse `$HOME` or a parent (a desktop launch starts there); console presets honor `-W DIR`.
+- The workspace root itself can no longer be an `rm` target.
+- `--safe-delete` covers wrappers, pipelines, assignments, redirects and agent `exec_argv`; unroutable `find`/`xargs` deletions are denied; trash ids are allocated under a lock.
+- `set -e` stops `for`/`while` loops and keeps the failing status.
+- `SessionManager.pump` drains a bounded amount per pane, so continuous output no longer freezes the console.
+- The fuzzer used the workspace as `$HOME`; it now uses a separate one and treats a startup refusal as an error.

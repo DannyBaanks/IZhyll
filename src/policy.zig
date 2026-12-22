@@ -6,10 +6,14 @@ pub const WorkspaceScope = struct {
     write_roots: []const []const u8 = &.{},
     delete_roots: []const []const u8 = &.{},
     protected_paths: []const []const u8 = &.{"/"},
+    /// Route `rm`/`unlink` to the trash and deny deletions that cannot be routed.
+    safe_delete: bool = false,
 };
 
 const destructive = [_][]const u8{ "rm", "rmdir", "unlink", "shred", "truncate" };
-const wrappers = [_][]const u8{ "env", "command", "nohup", "nice", "time" };
+const wrappers = [_][]const u8{ "env", "command", "nohup", "nice", "time", "exec", "timeout", "setsid", "stdbuf", "ionice" };
+const trashable = [_][]const u8{ "rm", "unlink" };
+const indirect_removers = [_][]const u8{ "rm", "rmdir", "unlink", "shred" };
 
 fn baseName(path: []const u8) []const u8 {
     if (std.mem.lastIndexOfScalar(u8, path, '/')) |i| return path[i + 1 ..];
@@ -89,6 +93,107 @@ fn provAt(provenance: []const contracts.FieldProvenance, i: usize) contracts.Fie
     return if (i < provenance.len) provenance[i] else .{};
 }
 
+const Head = struct {
+    /// Index of the real command after transparent wrappers (`fields.len` when absent).
+    index: usize,
+    changes_dir: bool = false,
+    split_string: bool = false,
+    lookup_only: bool = false,
+};
+
+fn isDuration(arg: []const u8) bool {
+    if (arg.len == 0 or !std.ascii.isDigit(arg[0])) return false;
+    const body = if (std.mem.indexOfScalar(u8, "smhd", arg[arg.len - 1]) != null) arg[0 .. arg.len - 1] else arg;
+    return std.mem.indexOfNone(u8, body, "0123456789.") == null;
+}
+
+/// Wrapper options whose value is a separate argument.
+fn takesValue(wrapper: []const u8, opt: []const u8) bool {
+    const table = [_]struct { []const u8, []const []const u8 }{
+        .{ "env", &.{ "-u", "--unset", "-C", "--chdir" } },
+        .{ "timeout", &.{ "-s", "--signal", "-k", "--kill-after" } },
+        .{ "stdbuf", &.{ "-i", "-o", "-e", "--input", "--output", "--error" } },
+        .{ "ionice", &.{ "-c", "-n", "--class", "--classdata" } },
+        .{ "nice", &.{ "-n", "--adjustment" } },
+        .{ "time", &.{ "-f", "-o", "--format", "--output" } },
+        .{ "exec", &.{"-a"} },
+    };
+    for (table) |row| if (std.mem.eql(u8, row[0], wrapper)) return inList(opt, row[1]);
+    return false;
+}
+
+fn resolveHead(fields: []const contracts.Field) Head {
+    var head: Head = .{ .index = 0 };
+    var depth: usize = 0;
+    while (head.index < fields.len and depth < 8) : (depth += 1) {
+        const wname = baseName(fields[head.index].bytes);
+        if (!inList(wname, &wrappers)) break;
+        const is_env = std.mem.eql(u8, wname, "env");
+        head.index += 1;
+        while (head.index < fields.len) {
+            const arg = fields[head.index].bytes;
+            if (std.mem.eql(u8, arg, "--")) {
+                head.index += 1;
+                break;
+            }
+            if (is_env) {
+                if (std.mem.startsWith(u8, arg, "-C") or std.mem.startsWith(u8, arg, "--chdir")) head.changes_dir = true;
+                if (std.mem.startsWith(u8, arg, "--split-string") or
+                    (arg.len > 1 and arg[0] == '-' and arg[1] != '-' and std.mem.indexOfScalar(u8, arg, 'S') != null))
+                    head.split_string = true;
+            }
+            if (std.mem.eql(u8, wname, "command") and (std.mem.eql(u8, arg, "-v") or std.mem.eql(u8, arg, "-V"))) head.lookup_only = true;
+            if (takesValue(wname, arg)) {
+                head.index += 2;
+                continue;
+            }
+            const is_assignment = is_env and arg.len > 0 and arg[0] != '-' and std.mem.indexOfScalar(u8, arg, '=') != null;
+            const is_opt = arg.len > 1 and arg[0] == '-';
+            if (!is_assignment and !is_opt and !isDuration(arg)) break;
+            head.index += 1;
+        }
+    }
+    head.index = @min(head.index, fields.len);
+    return head;
+}
+
+/// Finds deletions performed by a helper that takes them out of the shell's hands.
+fn indirectDelete(fields: []const contracts.Field, cmd: usize) ?usize {
+    const name = baseName(fields[cmd].bytes);
+    if (std.mem.eql(u8, name, "find")) {
+        for (fields[cmd + 1 ..], cmd + 1..) |field, at| {
+            if (std.mem.eql(u8, field.bytes, "-delete")) return at;
+            if (inList(field.bytes, &.{ "-exec", "-execdir", "-ok", "-okdir" })) {
+                const sub = resolveHead(fields[at + 1 ..]).index + at + 1;
+                if (sub < fields.len and inList(baseName(fields[sub].bytes), &indirect_removers)) return sub;
+            }
+        }
+    } else if (std.mem.eql(u8, name, "xargs")) {
+        var at = cmd + 1;
+        while (at < fields.len) {
+            const arg = fields[at].bytes;
+            if (inList(arg, &.{ "-I", "-d", "-E", "-a", "-n", "-P", "-L", "-s" })) {
+                at += 2;
+            } else if (arg.len > 1 and arg[0] == '-') {
+                at += 1;
+            } else break;
+        }
+        if (at < fields.len) {
+            const sub = resolveHead(fields[at..]).index + at;
+            if (sub < fields.len and inList(baseName(fields[sub].bytes), &indirect_removers)) return sub;
+        }
+    }
+    return null;
+}
+
+/// Index of the `rm`/`unlink` to route to the trash, looking through wrappers.
+pub fn safeDeleteIndex(scope: WorkspaceScope, fields: []const contracts.Field) ?usize {
+    if (!scope.safe_delete) return null;
+    const head = resolveHead(fields);
+    if (head.lookup_only or head.index >= fields.len) return null;
+    return if (inList(baseName(fields[head.index].bytes), &trashable)) head.index else null;
+}
+
 pub fn evaluateCommand(
     allocator: std.mem.Allocator,
     scope: WorkspaceScope,
@@ -96,37 +201,17 @@ pub fn evaluateCommand(
     provenance: []const contracts.FieldProvenance,
     cwd: []const u8,
 ) !contracts.PolicyVerdict {
-    var i: usize = 0;
-    var depth: usize = 0;
-    while (i < fields.len and depth < 8) : (depth += 1) {
-        const wname = baseName(fields[i].bytes);
-        if (!inList(wname, &wrappers)) break;
-        const is_env = std.mem.eql(u8, wname, "env");
-        i += 1;
-        while (i < fields.len) {
-            const arg = fields[i].bytes;
-            if (std.mem.eql(u8, arg, "--")) {
-                i += 1;
-                break;
-            }
-            if (is_env and (std.mem.eql(u8, arg, "-u") or std.mem.eql(u8, arg, "-C"))) {
-                i += 2;
-                continue;
-            }
-            if (is_env and std.mem.indexOfScalar(u8, arg, '=') != null and arg[0] != '-') {
-                i += 1;
-                continue;
-            }
-            const is_opt = arg.len > 1 and arg[0] == '-';
-            const is_num = arg.len > 0 and std.mem.indexOfNone(u8, arg, "0123456789") == null;
-            if (!is_opt and !is_num) break;
-            i += 1;
-        }
-    }
+    const head = resolveHead(fields);
+    const i = head.index;
+    if (scope.safe_delete and head.split_string) return deny(.unrecoverable_delete_in_safe_mode, 0);
     if (i >= fields.len) return allow();
+    if (scope.safe_delete) {
+        if (indirectDelete(fields, i)) |at| return deny(.unrecoverable_delete_in_safe_mode, at);
+    }
     if (!inList(baseName(fields[i].bytes), &destructive)) return allow();
     if (scope.mode == .readonly) return deny(.destructive_denied_in_readonly, i);
     if (scope.delete_roots.len == 0) return deny(.target_outside_scope, i);
+    if (scope.safe_delete and head.changes_dir) return deny(.unrecoverable_delete_in_safe_mode, i);
 
     var opts_done = false;
     var j = i + 1;
@@ -149,10 +234,10 @@ pub fn evaluateCommand(
             if (std.mem.eql(u8, path, trimRoot(p))) return deny(.protected_ancestor_target, j);
         }
         for (scope.write_roots) |r| {
-            if (isAncestorOf(path, r)) return deny(.protected_ancestor_target, j);
+            if (isWithinRoot(r, path)) return deny(.protected_ancestor_target, j);
         }
         for (scope.delete_roots) |r| {
-            if (isAncestorOf(path, r)) return deny(.protected_ancestor_target, j);
+            if (isWithinRoot(r, path)) return deny(.protected_ancestor_target, j);
         }
         var ok = false;
         for (scope.delete_roots) |r| {
@@ -326,4 +411,47 @@ test "write redirects" {
     try std.testing.expectEqual(contracts.Decision.allow, v4.decision);
     const v5 = try evaluateRedirect(a, safe, .in, "/etc/passwd", .{}, "/lab");
     try std.testing.expectEqual(contracts.Decision.allow, v5.decision);
+}
+
+test "workspace root itself is protected, its children are not" {
+    const a = std.testing.allocator;
+    const scope: WorkspaceScope = .{ .mode = .workspace_dev, .write_roots = &.{"/lab/ws"}, .delete_roots = &.{"/lab/ws"} };
+    const prov = [_]contracts.FieldProvenance{ .{}, .{}, .{ .origin = .quoted } };
+    for ([_][]const u8{ "/lab/ws", "/lab/ws/", ".", "sub/..", "/lab" }) |target| {
+        const v = try evaluateCommand(a, scope, &.{ f("rm"), f("-rf"), f(target) }, &prov, "/lab/ws");
+        try std.testing.expectEqual(contracts.PolicyReason.protected_ancestor_target, v.reason);
+    }
+    const ok = try evaluateCommand(a, scope, &.{ f("rm"), f("-rf"), f("sub") }, &prov, "/lab/ws");
+    try std.testing.expectEqual(contracts.Decision.allow, ok.decision);
+}
+
+test "safe_delete routes wrapped rm and denies unroutable deletions" {
+    const a = std.testing.allocator;
+    const scope: WorkspaceScope = .{ .mode = .workspace_dev, .write_roots = &.{"/ws"}, .delete_roots = &.{"/ws"}, .safe_delete = true };
+    try std.testing.expectEqual(@as(?usize, 0), safeDeleteIndex(scope, &.{ f("/bin/rm"), f("x") }));
+    try std.testing.expectEqual(@as(?usize, 2), safeDeleteIndex(scope, &.{ f("env"), f("A=1"), f("rm"), f("x") }));
+    try std.testing.expectEqual(@as(?usize, 4), safeDeleteIndex(scope, &.{ f("timeout"), f("-s"), f("KILL"), f("5s"), f("rm"), f("x") }));
+    try std.testing.expectEqual(@as(?usize, null), safeDeleteIndex(scope, &.{ f("command"), f("-v"), f("rm") }));
+    try std.testing.expectEqual(@as(?usize, null), safeDeleteIndex(.{}, &.{ f("rm"), f("x") }));
+
+    const denied = [_][]const contracts.Field{
+        &.{ f("find"), f("."), f("-delete") },
+        &.{ f("find"), f("."), f("-exec"), f("rm"), f("{}"), f(";") },
+        &.{ f("xargs"), f("-n"), f("1"), f("rm") },
+        &.{ f("env"), f("-C"), f("sub"), f("rm"), f("x") },
+        &.{ f("env"), f("-S"), f("rm x") },
+    };
+    for (denied) |argv| {
+        const v = try evaluateCommand(a, scope, argv, &.{}, "/ws");
+        try std.testing.expectEqual(contracts.PolicyReason.unrecoverable_delete_in_safe_mode, v.reason);
+    }
+    const allowed = [_][]const contracts.Field{
+        &.{ f("find"), f("."), f("-name"), f("rm") },
+        &.{ f("xargs"), f("grep"), f("rm") },
+        &.{ f("env"), f("-C"), f("sub"), f("ls") },
+    };
+    for (allowed) |argv| {
+        const v = try evaluateCommand(a, scope, argv, &.{}, "/ws");
+        try std.testing.expectEqual(contracts.Decision.allow, v.decision);
+    }
 }

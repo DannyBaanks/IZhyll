@@ -99,6 +99,10 @@ python3 -I tests/fuzz_deletist.py --cases 200 --seed 20261219 --json
 ```bash
 # Papelera acotada y undo dentro del workspace (con --safe-delete incluso `rm` se puede deshacer)
 izhyll --workspace-dev . --safe-delete -c 'rm -rf "tmp-dir" && trash-list && undo'
+# Con --safe-delete se rechazan find -delete, find -exec rm y xargs rm. Ojo: lo que borre otro programa
+# (/bin/sh -c 'rm x', python3, git clean), shred y truncate NO pasa por la papelera.
+# workspace_dev y los presets --claude/--codex/--agy no arrancan si la carpeta es $HOME: entra a tu proyecto,
+# o usa `izhyll-console -W /ruta/proyecto --claude`. Para forzarlo: --allow-home-workspace.
 
 # Pipelines de dataflow nativos (`df`) sobre JSONL/CSV — funcionan en modo readonly Landlock
 izhyll -c 'cat audit.jsonl | df where decision == deny | df select seq reason cwd | df to-table'

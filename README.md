@@ -134,7 +134,8 @@ EOF'
 
 Additional flags:
 - `--allow-write DIR` (repeatable): add extra writable roots (directories or single files/char devices such as `/dev/ptmx`).
-- `--safe-delete`: route approved `rm` targets inside `workspace_dev` to `.izhyll-trash/` (256 entries / 64 MiB cap) so `undo` / `restore` recovers them.
+- `--safe-delete`: route approved `rm`/`unlink` targets inside `workspace_dev` to `.izhyll-trash/` (256 entries / 64 MiB cap) so `undo` / `restore` recovers them. Covers pipelines, subshells, wrappers (`command`, `env`, `timeout`, ...) and agent `exec_argv`; `find -delete`, `find -exec rm` and `xargs rm` are denied. **Not covered:** deletions made inside another program (`/bin/sh -c 'rm x'`, `python3`, `git clean`), `shred` and `truncate`.
+- `--allow-home-workspace`: `workspace_dev` (including `--claude`/`--codex`/`--agy`) refuses `$HOME` or a parent of it with exit `125`; this flag overrides that.
 - `--profile .izhyll.json`: load a declarative workspace policy with **monotonic tightening** (a repo profile can never weaken an explicit CLI mode).
 - `--receipts PATH`: open an append-only `O_CLOEXEC` SHA-256 hash-chained JSONL log *before* Landlock activates (auto-redacting `*_KEY=`, `*_TOKEN=`, `*_SECRET=`, and `Bearer ...`).
 

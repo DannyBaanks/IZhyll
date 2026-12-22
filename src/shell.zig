@@ -22,7 +22,9 @@ const usage =
     \\                             and unquoted/empty/outside-scope deletions are still denied.
     \\  --allow-write DIR          Add an extra writable root (repeatable).
     \\  --codex | --agy | --claude Preset: workspace_dev (.) + --safe-delete + minimal agent state dirs.
-    \\  --safe-delete              Route approved `rm` targets inside workspace_dev to bounded safe-trash.
+    \\  --safe-delete              Route approved `rm` targets inside workspace_dev to bounded safe-trash;
+    \\                             deny `find -delete`, `xargs rm` and similar forms it cannot route.
+    \\  --allow-home-workspace     Permit workspace_dev on $HOME or a parent of it (refused by default).
     \\  --profile PATH             Load declarative `.izhyll.json` workspace policy (never weakens CLI mode).
     \\  --receipts PATH            Append SHA-256 hash-chained JSONL execution receipts (O_CLOEXEC).
     \\  --agent                    Run structured JSONL v1 agent protocol over stdin/stdout inside Landlock.
@@ -49,9 +51,11 @@ fn report(err: anyerror) u8 {
     host.write(2, "izhyll: ");
     host.write(2, @errorName(err));
     host.write(2, "\n");
+    if (err == error.HomeAsWorkspace) host.write(2, "izhyll: refusing workspace_dev on $HOME or a parent of it. " ++
+        "cd into a project (or pass its directory); --allow-home-workspace overrides.\n");
     return switch (err) {
         error.RemovalOrTruncationDenied, error.PlanNotAllowed, error.PolicyDenied, error.RedirectDenied => 126,
-        error.LandlockAbi3Required, error.LandlockCreate, error.LandlockAddRule, error.LandlockRestrict, error.InvalidRootPath, error.EmptyWriteRoots => 125,
+        error.LandlockAbi3Required, error.LandlockCreate, error.LandlockAddRule, error.LandlockRestrict, error.InvalidRootPath, error.EmptyWriteRoots, error.HomeAsWorkspace => 125,
         else => 2,
     };
 }
@@ -184,6 +188,7 @@ fn session(a: std.mem.Allocator, args: []const [:0]const u8) !u8 {
     var mode: contracts.SecurityMode = .readonly;
     var cli_mode_explicit = false;
     var safe_delete = false;
+    var allow_home = false;
     var profile_path: ?[:0]const u8 = null;
     var raw_roots: std.ArrayList([]const u8) = .empty;
     var receipt_path: ?[:0]const u8 = null;
@@ -236,6 +241,10 @@ fn session(a: std.mem.Allocator, args: []const [:0]const u8) !u8 {
         }
         if (eql(u8, arg, "--safe-delete")) {
             safe_delete = true;
+            continue;
+        }
+        if (eql(u8, arg, "--allow-home-workspace")) {
+            allow_home = true;
             continue;
         }
         if (eql(u8, arg, "--profile")) {
@@ -368,9 +377,20 @@ fn session(a: std.mem.Allocator, args: []const [:0]const u8) !u8 {
         try roots_slice.append(a, canon);
     }
 
+    // An agent launched from a desktop icon starts in $HOME: never make that deletable by accident.
+    if (mode == .workspace_dev and !allow_home) {
+        if (host.env("HOME")) |home| {
+            if (home.len > 0) {
+                const home_canon = try canonicalRoot(a, home);
+                for (roots_slice.items) |r| {
+                    if (policy.isWithinRoot(home_canon, r)) return error.HomeAsWorkspace;
+                }
+            }
+        }
+    }
+
     var state = engine.State.init(a);
     defer state.deinit();
-    state.safe_delete = safe_delete;
 
     if (receipt_path) |rp| {
         state.receipt_fd = try host.openReceiptFile(rp.ptr);
@@ -393,6 +413,7 @@ fn session(a: std.mem.Allocator, args: []const [:0]const u8) !u8 {
         .write_roots = roots_slice.items,
         .delete_roots = if (mode == .workspace_dev) roots_slice.items else &.{},
         .protected_paths = protected.items,
+        .safe_delete = safe_delete and mode == .workspace_dev,
     };
 
     try host.protect(.{
@@ -408,6 +429,7 @@ fn session(a: std.mem.Allocator, args: []const [:0]const u8) !u8 {
             .cwd = host.env("PWD") orelse "/",
             .shell_runner = engine.runCommandForAgent,
             .shell_ctx = @ptrCast(&state),
+            .trash_runner = engine.runTrashForAgent,
             .receipts = &state.receipts,
             .receipt_fd = if (state.receipt_fd) |fd| @intCast(fd) else null,
         };

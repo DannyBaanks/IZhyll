@@ -6,6 +6,8 @@ const linux = std.os.linux;
 const policy = @import("policy.zig");
 
 pub const trash_dir_name = ".izhyll-trash";
+/// `LOCK_EX` from the Linux flock(2) ABI (absent from std.os.linux in Zig 0.16).
+const lock_exclusive: i32 = 2;
 pub const max_entries: usize = 256;
 pub const max_total_bytes: u64 = 64 * 1024 * 1024;
 
@@ -470,6 +472,19 @@ pub fn trashPath(
         size = walk.total;
     }
 
+    // Pipeline stages and background jobs can trash concurrently: serialize id allocation.
+    try ensureStoreDirs(allocator, root);
+    const base = try trashBase(allocator, root);
+    defer allocator.free(base);
+    const lock_fd = try openDir(allocator, base);
+    defer _ = linux.close(lock_fd);
+    while (true) {
+        const lock_rc = linux.flock(lock_fd, lock_exclusive);
+        if (linux.errno(lock_rc) == .INTR) continue;
+        if (linux.errno(lock_rc) != .SUCCESS) return Error.IoFailed;
+        break;
+    }
+
     const loaded = try loadManifest(allocator, root);
     defer freeEntries(allocator, loaded.entries);
     var active_count: usize = 0;
@@ -492,7 +507,6 @@ pub fn trashPath(
     const sha_owned: ?[]const u8 = if (sha) |hash| try allocator.dupe(u8, &hash) else null;
     errdefer if (sha_owned) |hash| allocator.free(hash);
 
-    try ensureStoreDirs(allocator, root);
     const ztarget = try dupZ(allocator, target);
     defer allocator.free(ztarget);
     const zstored = try dupZ(allocator, stored);

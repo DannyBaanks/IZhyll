@@ -34,7 +34,6 @@ pub const State = struct {
     in_condition: bool = false,
     in_trap: bool = false,
     interactive: bool = false,
-    safe_delete: bool = false,
     break_levels: u32 = 0,
     continue_levels: u32 = 0,
     loop_depth: u32 = 0,
@@ -516,9 +515,19 @@ fn readAllStdin(a: Allocator, max_bytes: usize) ![]u8 {
     return out.toOwnedSlice(a);
 }
 
-fn baseName(path: []const u8) []const u8 {
-    if (std.mem.lastIndexOfScalar(u8, path, '/')) |i| return path[i + 1 ..];
-    return path;
+/// Arguments (starting at `rm`/`unlink`) to send to the trash instead of executing.
+fn safeDeleteArgs(state: *const State, cmd: PreparedCommand) ?[]const [:0]const u8 {
+    const idx = policy.safeDeleteIndex(state.scope, cmd.plan.argv) orelse return null;
+    return cmd.args[idx..];
+}
+
+/// Agent `exec_argv` counterpart; runs in the forked child.
+pub fn runTrashForAgent(raw_ctx: *anyopaque, args: []const [:0]const u8) u8 {
+    const state: *State = @ptrCast(@alignCast(raw_ctx));
+    detachChildReceipts(state);
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    return runSafeDeleteRm(arena.allocator(), state, args);
 }
 
 fn runSafeDeleteRm(a: Allocator, state: *State, args: []const [:0]const u8) u8 {
@@ -1285,15 +1294,18 @@ fn runPreparedSimplePipeline(a: Allocator, state: *State, commands: []const Prep
             }
             return 0;
         }
-        if (only.assignments.len == 0) {
-            if (state.safe_delete and eql(u8, baseName(only.args[0]), "rm")) {
-                return runSafeDeleteRm(a, state, only.args);
+        if (safeDeleteArgs(state, only)) |rm_args| {
+            if (eql(u8, only.args[0], "exec")) state.exiting = true;
+            // With redirects or assignments the forked stage below does the routing.
+            if (only.assignments.len == 0 and only.redirects.len == 0) return runSafeDeleteRm(a, state, rm_args);
+        } else {
+            if (only.assignments.len == 0) {
+                if (state.functions.get(only.args[0])) |func_body| {
+                    return try runFunction(a, state, func_body, only);
+                }
             }
-            if (state.functions.get(only.args[0])) |func_body| {
-                return try runFunction(a, state, func_body, only);
-            }
+            if (try runSingleBuiltinWithRedirects(a, state, only)) |code| return code;
         }
-        if (try runSingleBuiltinWithRedirects(a, state, only)) |code| return code;
     }
 
     var pids: [script.max_stages]c.pid_t = undefined;
@@ -1333,6 +1345,7 @@ fn runPreparedSimplePipeline(a: Allocator, state: *State, commands: []const Prep
                 if (c.setenv(asgn.name.ptr, asgn.value.ptr, 1) != 0) c._exit(125);
             }
             if (cmd.args.len == 0) c._exit(0);
+            if (safeDeleteArgs(state, cmd)) |rm_args| c._exit(runSafeDeleteRm(a, state, rm_args));
             if (state.functions.get(cmd.args[0])) |func_body| {
                 const code = runFunction(a, state, func_body, .{
                     .plan = cmd.plan,
@@ -1559,7 +1572,7 @@ fn evalLoopBody(a: Allocator, state: *State, lp: script.LoopStmt) anyerror!void 
         if (!keep_going) break;
         try evalList(a, state, lp.body);
         last_body_status = state.status;
-        if (state.exiting or state.returning or state.status == 130) return;
+        if (state.exiting or state.returning or state.errexit_triggered or state.status == 130) return;
         if (state.break_levels > 0) {
             state.break_levels -= 1;
             break;
@@ -1605,7 +1618,7 @@ fn evalForBody(a: Allocator, state: *State, fs: script.ForStmt) anyerror!void {
         }
         try evalList(a, state, fs.body);
         last_status = state.status;
-        if (state.exiting or state.returning or state.status == 130) return;
+        if (state.exiting or state.returning or state.errexit_triggered or state.status == 130) return;
         if (state.break_levels > 0) {
             state.break_levels -= 1;
             break;

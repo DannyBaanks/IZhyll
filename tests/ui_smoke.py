@@ -69,6 +69,12 @@ class ConsoleUiSmokeM3(unittest.TestCase):
                 self.assertTrue(receipts.exists(), "expected live receipt file from console PTY")
                 receipt_text = receipts.read_text(encoding="utf-8")
                 self.assertIn('"decision":"deny"', receipt_text)
+                # A flooding pane must not starve rendering.
+                flood = subprocess.run(
+                    [str(CONSOLE_BIN), "--readonly", "--shell", str(SHELL_BIN), "-c", "yes", "--smoke-frames", "10"],
+                    cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=20,
+                )
+                self.assertEqual(flood.returncode, 0, flood.stderr)
         finally:
             xvfb_proc.terminate()
             try:

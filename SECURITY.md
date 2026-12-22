@@ -7,7 +7,7 @@ IZhyll is designed to stop **accidental and malformed destructive operations** b
 It enforces **three independent layers**:
 
 1. **No implicit word-splitting or variable globbing** (`src/vars.zig`, `src/glob.zig`): one shell word expands to one argument, even when it contains spaces or wildcards.
-2. **Provenance-aware pre-execution policy** (`src/policy.zig`): blocks unquoted parameters, unquoted command substitutions, empty parameter prefixes, out-of-scope targets, protected ancestors (`/` and `$HOME`), and wrapper bypasses (`env`, `command`, `nohup`, `nice`, `time`) before `fork` or `open`.
+2. **Provenance-aware pre-execution policy** (`src/policy.zig`): blocks unquoted parameters, unquoted command substitutions, empty parameter prefixes, out-of-scope targets, protected targets (`/`, `$HOME`, the workspace root itself and its ancestors), and wrapper bypasses (`env`, `command`, `nohup`, `nice`, `time`) before `fork` or `open`.
 3. **Linux Landlock ABI 3+ kernel confinement** (`src/sandbox.zig`): irreversibly restricts writes, creates, truncates, renames, and unlinks for the shell and **every descendant process** (including child `/bin/bash`, `python3`, or native binaries).
 
 ## Explicit non-goals (read carefully)

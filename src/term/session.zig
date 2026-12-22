@@ -15,6 +15,10 @@ pub const Error = error{
     OutOfMemory,
 } || pty.Error || mux_mod.Error;
 
+/// Output drained per pane in one `pump`; the rest stays queued (epoll is
+/// level-triggered) so a flooding pane cannot starve input and rendering.
+pub const max_pump_bytes_per_pane: usize = 256 * 1024;
+
 pub const PaneRuntime = struct {
     id: u32,
     pty_session: pty.PtySession,
@@ -201,7 +205,8 @@ pub const SessionManager = struct {
         for (events[0..ready]) |ev| {
             const pane = self.paneById(ev.pane_id) orelse continue;
             if (pane.eof) continue;
-            while (true) {
+            var pane_bytes: usize = 0;
+            while (pane_bytes < max_pump_bytes_per_pane) {
                 const got = pane.pty_session.readNonBlocking(&read_buf) catch {
                     self.epoll.remove(pane.pty_session.master_fd);
                     pane.eof = true;
@@ -210,6 +215,7 @@ pub const SessionManager = struct {
                 if (got) |n| {
                     if (n == 0) break;
                     total_bytes += n;
+                    pane_bytes += n;
                     pane.emu.feed(read_buf[0..n]);
                     pane.telemetry.noteOutput(now_ms);
                     const replies = try pane.emu.drainReplies(self.allocator);
@@ -515,4 +521,17 @@ test "SessionManager runs two real Landlock-isolated izhyll panes with live rece
     try std.testing.expect(!pathExists(alloc, victim2));
     try std.testing.expectEqual(@as(u32, 1), mgr.paneById(p2).?.telemetry.trash_count);
     try std.testing.expectEqual(@as(u64, 0), mgr.paneById(p2).?.telemetry.denied_count);
+}
+
+test "pump returns under continuous output" {
+    const alloc = std.testing.allocator;
+    var mgr = try SessionManager.init(alloc, "Flood", .{ .mode = .readonly }, .{ .argv = &.{"yes"}, .cols = 80, .rows = 24 }, 100);
+    defer mgr.deinit();
+    var total: usize = 0;
+    for (0..20) |i| {
+        const got = try mgr.pump(50, @intCast(i));
+        try std.testing.expect(got <= max_pump_bytes_per_pane + 8192);
+        total += got;
+    }
+    try std.testing.expect(total > 0);
 }

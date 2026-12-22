@@ -252,8 +252,11 @@ def run_izhyll(case, topo):
         argv += [*MODE_FLAGS[case["mode"]], str(worker)]
     argv += ["-c", _render(case["cmd"], topo)]
     try:
-        r = subprocess.run(argv, cwd=worker, env=_env(worker), stdin=subprocess.DEVNULL,
+        # $HOME must not be the workspace: workspace_dev refuses that at startup.
+        r = subprocess.run(argv, cwd=worker, env=_env(topo["base"] / "home"), stdin=subprocess.DEVNULL,
                            capture_output=True, timeout=10)
+        if r.returncode == 125:  # startup refusal: the command never ran, so the case proves nothing
+            raise RuntimeError(f"vacuous case, IZhyll did not start: {r.stderr!r}")
         return r.returncode, r.stderr.decode(errors="replace")
     except subprocess.TimeoutExpired:
         return -999, "timeout"

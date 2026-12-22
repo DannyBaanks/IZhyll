@@ -68,6 +68,8 @@ pub const PolicyReason = enum {
     empty_parameter_in_destructive,
     target_outside_scope,
     protected_ancestor_target,
+    /// Deletion form that `--safe-delete` cannot route to the trash (find -delete, xargs rm, ...).
+    unrecoverable_delete_in_safe_mode,
     redirect_outside_scope,
     redirect_denied_in_readonly,
     unsafe_wrapper_command,

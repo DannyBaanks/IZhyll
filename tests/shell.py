@@ -701,6 +701,72 @@ class BloqueD(unittest.TestCase):
             self.assertIn(b"purged=1 kept=0", res_p.stdout)
             self.assertIn(b"(trash empty)", res_p.stdout)
 
+    def test_safe_delete_covers_every_routable_form(self):
+        forms = ['rm "a.txt"', 'command rm "a.txt"', 'env X=1 rm "a.txt"', 'X=1 rm "a.txt"', 'rm "a.txt" | cat',
+                 'rm "a.txt" 2>/dev/null', 'timeout 5s rm "a.txt"', 'exec rm "a.txt"', 'unlink "a.txt"', '( rm "a.txt" )']
+        denied = ['find . -name a.txt -delete', 'find . -name a.txt -exec rm {} +', 'echo a.txt | xargs rm', 'env -C . rm a.txt']
+        for cmd in forms + denied:
+            with self.subTest(cmd=cmd), tempfile.TemporaryDirectory() as td:
+                ws = Path(td).resolve()
+                (ws / "a.txt").write_text("keep me")
+                base = ("--workspace-dev", str(ws), "--safe-delete", "-c")
+                if cmd in denied:
+                    err = invoke(*base, cmd, code=126, cwd=ws).stderr
+                    self.assertIn(b"unrecoverable_delete_in_safe_mode", err)
+                else:
+                    invoke(*base, cmd, cwd=ws)
+                    self.assertFalse((ws / "a.txt").exists())
+                    invoke(*base, "undo", cwd=ws)
+                self.assertEqual((ws / "a.txt").read_text(), "keep me")
+
+    def test_safe_delete_concurrent_stages_keep_both_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td).resolve()
+            (ws / "a").write_text("A")
+            (ws / "b").write_text("B")
+            invoke("--workspace-dev", str(ws), "--safe-delete", "-c", 'rm "a" | rm "b"; undo; undo', cwd=ws)
+            self.assertEqual((ws / "a").read_text() + (ws / "b").read_text(), "AB")
+
+    def test_agent_exec_argv_honors_safe_delete(self):
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td).resolve()
+            (ws / "a.txt").write_text("keep me")
+            req = json.dumps({"v": 1, "id": "1", "action": "exec_argv", "argv": ["rm", "-f", "a.txt"]}) + "\n"
+            out = invoke("--workspace-dev", str(ws), "--safe-delete", "--agent", data=req.encode(), cwd=ws)
+            self.assertTrue(json.loads(out.stdout)["ok"], out.stdout)
+            self.assertFalse((ws / "a.txt").exists())
+            invoke("--workspace-dev", str(ws), "-c", "undo", cwd=ws)
+            self.assertEqual((ws / "a.txt").read_text(), "keep me")
+
+    def test_workspace_root_cannot_be_removed(self):
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td).resolve()
+            (ws / "a.txt").write_text("keep me")
+            for cmd in ('W="$PWD"; rm -rf "$W"', "rm -rf ."):
+                err = invoke("--workspace-dev", str(ws), "-c", cmd, code=126, cwd=ws).stderr
+                self.assertIn(b"protected_ancestor_target", err)
+            self.assertEqual((ws / "a.txt").read_text(), "keep me")
+
+    def test_home_is_refused_as_dev_workspace(self):
+        def launch(cwd, home, *args):
+            return subprocess.run([BIN, *args, "-c", "true"], cwd=cwd, env={**ENV, "HOME": str(home)},
+                                  capture_output=True, timeout=5)
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td).resolve() / "home"
+            repo = home / "repo"
+            repo.mkdir(parents=True)
+            for args in (("--claude",), ("--codex",), ("--agy",), ("-W",), ("--workspace-dev", str(home.parent))):
+                res = launch(home, home, *args)
+                self.assertEqual(res.returncode, 125, (args, res.stderr))
+                self.assertIn(b"HomeAsWorkspace", res.stderr)
+            self.assertEqual(launch(repo, home, "--claude").returncode, 0)
+            self.assertEqual(launch(home, home, "-W", "--allow-home-workspace").returncode, 0)
+
+    def test_errexit_stops_loops_with_failure(self):
+        for loop in ("for i in 1 2 3; do echo $i; false; done", "while true; do echo 1; false; done"):
+            with self.subTest(loop=loop):
+                self.assertEqual(invoke("-c", f"set -e; {loop}; echo bad", code=1).stdout, b"1\n")
+
     def test_dataflow_pipelines_in_readonly_landlock(self):
         script_src = (
             "cat <<'CSV' | df from-csv | df where score '>=' 80 | df sort-by --desc score | df select name score | df to-csv\n"

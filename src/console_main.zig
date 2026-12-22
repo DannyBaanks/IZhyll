@@ -390,6 +390,12 @@ fn syncPaneSizesForLayout(
     try mgr.syncLayoutSizes(cell_vp, 1);
 }
 
+/// Agent presets take their working directory as the workspace, so honor `-W DIR`.
+fn presetCwd(security: term_contracts.PaneSecurityProfile) ?[]const u8 {
+    const root = security.workspace_root;
+    return if (root.len == 0 or std.mem.eql(u8, root, ".")) null else root;
+}
+
 fn spawnCommandArgv(
     allocator: std.mem.Allocator,
     shell_bin: []const u8,
@@ -527,7 +533,7 @@ fn executePaletteAction(
             sec.agent_kind = .codex;
             if (sec.workspace_root.len == 0) sec.workspace_root = ".";
             const argv: []const []const u8 = &.{ shell_bin, "--codex", "-c", "codex" };
-            _ = mgr.spawnWorkspace("Codex", sec, .{ .argv = argv, .cols = init_cols, .rows = init_rows }) catch {};
+            _ = mgr.spawnWorkspace("Codex", sec, .{ .argv = argv, .cwd = presetCwd(sec), .cols = init_cols, .rows = init_rows }) catch {};
         },
         .spawn_agy_caged => {
             var sec = base_security;
@@ -536,7 +542,7 @@ fn executePaletteAction(
             sec.agent_kind = .agy;
             if (sec.workspace_root.len == 0) sec.workspace_root = ".";
             const argv: []const []const u8 = &.{ shell_bin, "--agy", "-c", "agy" };
-            _ = mgr.spawnWorkspace("AGY", sec, .{ .argv = argv, .cols = init_cols, .rows = init_rows }) catch {};
+            _ = mgr.spawnWorkspace("AGY", sec, .{ .argv = argv, .cwd = presetCwd(sec), .cols = init_cols, .rows = init_rows }) catch {};
         },
         .spawn_claude_caged => {
             var sec = base_security;
@@ -545,7 +551,7 @@ fn executePaletteAction(
             sec.agent_kind = .claude;
             if (sec.workspace_root.len == 0) sec.workspace_root = ".";
             const argv: []const []const u8 = &.{ shell_bin, "--claude", "-c", "claude" };
-            _ = mgr.spawnWorkspace("Claude", sec, .{ .argv = argv, .cols = init_cols, .rows = init_rows }) catch {};
+            _ = mgr.spawnWorkspace("Claude", sec, .{ .argv = argv, .cwd = presetCwd(sec), .cols = init_cols, .rows = init_rows }) catch {};
         },
         .spawn_shell_ro => {
             var sec = base_security;
@@ -844,7 +850,7 @@ pub fn main(init: std.process.Init) !void {
         allocator,
         "Workspace 1",
         cli.security,
-        .{ .argv = init_argv, .cols = init_cols, .rows = init_rows },
+        .{ .argv = init_argv, .cwd = if (cli.agent_preset != null) presetCwd(cli.security) else null, .cols = init_cols, .rows = init_rows },
         cfg_watcher.config.scrollback_lines,
     );
     defer mgr.deinit();
