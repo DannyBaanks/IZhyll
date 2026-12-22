@@ -649,7 +649,7 @@ pub fn emitOverlay(
     );
 
     // 2. Centered card with 1px accent border.
-    try batch.pushSolid(allocator, layout.card, theme.sidebar_bg.withAlpha(245));
+    try batch.pushSolid(allocator, layout.card, theme.sidebar_bg);
     try batch.pushSplitBorder(allocator, layout.card, 1, theme.divider_focused);
 
     // 3. Query input box with `> <query>_`.

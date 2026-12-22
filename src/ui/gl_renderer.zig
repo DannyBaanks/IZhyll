@@ -168,6 +168,9 @@ fn loadFn(comptime T: type, loader: LoaderFn, name: [:0]const u8) !T {
 pub const RenderBatch = struct {
     solids: std.ArrayList(types.SolidQuad) = .empty,
     glyphs: std.ArrayList(types.GlyphQuad) = .empty,
+    /// Quads from these indices on are drawn above every earlier glyph.
+    overlay_solids: ?usize = null,
+    overlay_glyphs: ?usize = null,
 
     pub fn init() RenderBatch {
         return .{};
@@ -182,6 +185,14 @@ pub const RenderBatch = struct {
     pub fn clear(self: *RenderBatch) void {
         self.solids.clearRetainingCapacity();
         self.glyphs.clearRetainingCapacity();
+        self.overlay_solids = null;
+        self.overlay_glyphs = null;
+    }
+
+    /// Everything pushed after this call covers what was pushed before, text included.
+    pub fn beginOverlay(self: *RenderBatch) void {
+        self.overlay_solids = self.solids.items.len;
+        self.overlay_glyphs = self.glyphs.items.len;
     }
 
     pub fn pushSolid(self: *RenderBatch, allocator: std.mem.Allocator, rect: types.RectPx, color: types.Rgba) !void {
@@ -483,25 +494,36 @@ pub const GlRenderer = struct {
         self.gl.clear(GL_COLOR_BUFFER_BIT);
         self.gl.enable(GL_BLEND);
         self.gl.blend_func(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        if (batch.solids.items.len > 0) {
-            self.gl.use_program(self.solid_program);
-            self.gl.uniform_2f(self.solid_viewport, @floatFromInt(viewport_w), @floatFromInt(viewport_h));
-            self.gl.bind_vertex_array(self.solid_vao);
-            self.gl.bind_buffer(GL_ARRAY_BUFFER, self.solid_vbo);
-            self.gl.buffer_data(GL_ARRAY_BUFFER, @intCast(batch.solids.items.len * @sizeOf(types.SolidQuad)), batch.solids.items.ptr, GL_STREAM_DRAW);
-            self.gl.draw_arrays_instanced(GL_TRIANGLES, 0, 6, @intCast(batch.solids.items.len));
-        }
-        if (batch.glyphs.items.len > 0) {
-            self.gl.use_program(self.glyph_program);
-            self.gl.uniform_2f(self.glyph_viewport, @floatFromInt(viewport_w), @floatFromInt(viewport_h));
-            self.gl.active_texture(GL_TEXTURE0);
-            self.gl.bind_texture(GL_TEXTURE_2D, self.atlas_texture);
-            self.gl.bind_vertex_array(self.glyph_vao);
-            self.gl.bind_buffer(GL_ARRAY_BUFFER, self.glyph_vbo);
-            self.gl.buffer_data(GL_ARRAY_BUFFER, @intCast(batch.glyphs.items.len * @sizeOf(types.GlyphQuad)), batch.glyphs.items.ptr, GL_STREAM_DRAW);
-            self.gl.draw_arrays_instanced(GL_TRIANGLES, 0, 6, @intCast(batch.glyphs.items.len));
-        }
+        // Two passes, so an overlay covers the text below it.
+        const solids_split = @min(batch.overlay_solids orelse batch.solids.items.len, batch.solids.items.len);
+        const glyphs_split = @min(batch.overlay_glyphs orelse batch.glyphs.items.len, batch.glyphs.items.len);
+        self.drawSolids(viewport_w, viewport_h, batch.solids.items[0..solids_split]);
+        self.drawGlyphs(viewport_w, viewport_h, batch.glyphs.items[0..glyphs_split]);
+        self.drawSolids(viewport_w, viewport_h, batch.solids.items[solids_split..]);
+        self.drawGlyphs(viewport_w, viewport_h, batch.glyphs.items[glyphs_split..]);
         self.gl.bind_vertex_array(0);
+    }
+
+    fn drawSolids(self: *GlRenderer, viewport_w: u32, viewport_h: u32, quads: []const types.SolidQuad) void {
+        if (quads.len == 0) return;
+        self.gl.use_program(self.solid_program);
+        self.gl.uniform_2f(self.solid_viewport, @floatFromInt(viewport_w), @floatFromInt(viewport_h));
+        self.gl.bind_vertex_array(self.solid_vao);
+        self.gl.bind_buffer(GL_ARRAY_BUFFER, self.solid_vbo);
+        self.gl.buffer_data(GL_ARRAY_BUFFER, @intCast(quads.len * @sizeOf(types.SolidQuad)), quads.ptr, GL_STREAM_DRAW);
+        self.gl.draw_arrays_instanced(GL_TRIANGLES, 0, 6, @intCast(quads.len));
+    }
+
+    fn drawGlyphs(self: *GlRenderer, viewport_w: u32, viewport_h: u32, quads: []const types.GlyphQuad) void {
+        if (quads.len == 0) return;
+        self.gl.use_program(self.glyph_program);
+        self.gl.uniform_2f(self.glyph_viewport, @floatFromInt(viewport_w), @floatFromInt(viewport_h));
+        self.gl.active_texture(GL_TEXTURE0);
+        self.gl.bind_texture(GL_TEXTURE_2D, self.atlas_texture);
+        self.gl.bind_vertex_array(self.glyph_vao);
+        self.gl.bind_buffer(GL_ARRAY_BUFFER, self.glyph_vbo);
+        self.gl.buffer_data(GL_ARRAY_BUFFER, @intCast(quads.len * @sizeOf(types.GlyphQuad)), quads.ptr, GL_STREAM_DRAW);
+        self.gl.draw_arrays_instanced(GL_TRIANGLES, 0, 6, @intCast(quads.len));
     }
 };
 
@@ -688,4 +710,19 @@ test "RenderBatch clear retains allocations across frames" {
     try batch.pushGlyph(std.testing.allocator, 0, 0, .{ .width_px = 1, .height_px = 1, .ascender_px = 1, .descender_px = 0, .underline_pos_px = 0, .underline_thickness_px = 1 }, .{ .atlas_x = 0, .atlas_y = 0, .width = 1, .height = 1, .bearing_x = 0, .bearing_y = 0, .advance_px = 1 }, 1, 1, types.Rgba.fromHex(0xffffff));
     try std.testing.expectEqual(solid_capacity, batch.solids.capacity);
     try std.testing.expectEqual(glyph_capacity, batch.glyphs.capacity);
+}
+
+test "beginOverlay marks where the covering layer starts and clear resets it" {
+    const allocator = std.testing.allocator;
+    var batch = RenderBatch.init();
+    defer batch.deinit(allocator);
+    const rect = types.RectPx{ .x = 0, .y = 0, .w = 4, .h = 4 };
+    const color = types.Rgba.fromHex(0xFFFFFF);
+    try batch.pushSolid(allocator, rect, color);
+    batch.beginOverlay();
+    try batch.pushSolid(allocator, rect, color);
+    try std.testing.expectEqual(@as(?usize, 1), batch.overlay_solids);
+    try std.testing.expectEqual(@as(?usize, 0), batch.overlay_glyphs);
+    batch.clear();
+    try std.testing.expectEqual(@as(?usize, null), batch.overlay_solids);
 }

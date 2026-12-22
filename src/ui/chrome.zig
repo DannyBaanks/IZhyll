@@ -362,8 +362,8 @@ fn workspaceListRect(layout: *const ChromeLayout, metrics: types.CellMetrics) ty
 fn chipWidthForItem(item: WorkspaceItem, metrics: types.CellMetrics) i32 {
     const cw = cellW(metrics);
     const name_len: i32 = @intCast(@min(item.name.len, 18));
-    const count_chars: i32 = if (item.pane_count >= 100) 4 else if (item.pane_count >= 10) 3 else 2;
-    // dot (8) + gap (5) + name + " N" + horizontal padding (14)
+    const count_chars: i32 = if (item.pane_count >= 100) 6 else if (item.pane_count >= 10) 5 else 4;
+    // dot (8) + gap (5) + name + " [N]" + horizontal padding (14)
     return @max(64, 8 + 5 + (name_len + count_chars) * cw + 14);
 }
 
@@ -705,7 +705,7 @@ pub fn emitChrome(
             const text_y = r.y + @divTrunc(@max(0, r.h - ch), 2);
             const text_max_w = @max(0, r.w - 22);
             const fg = if (item.has_alert) theme.alert_red else if (item.active) theme.fg else muted_fg;
-            try appendFmtText(allocator, texts, text_x, text_y, text_max_w, "{s} {d}", .{ item.name, item.pane_count }, fg, item.active);
+            try appendFmtText(allocator, texts, text_x, text_y, text_max_w, "{s} [{d}]", .{ item.name, item.pane_count }, fg, item.active);
         }
     }
 
@@ -716,9 +716,7 @@ pub fn emitChrome(
         const hud_sep_x = if (hud.x <= layout.content_rect.x) hud.x + hud.w - 1 else hud.x;
         try batch.pushSolid(allocator, .{ .x = hud_sep_x, .y = hud.y, .w = 1, .h = hud.h }, theme.divider);
         const hdr_h = @min(sidebarHeaderHeight(metrics), hud.h);
-        if (hdr_h >= ch) {
-            try appendText(allocator, texts, hud.x + pad_x, hud.y + @divTrunc(hdr_h - ch, 2), hud.w - pad_x * 2, "HUD", theme.fg, true);
-        }
+        // The drawer (`agent_hud.zig`) draws its own title.
         if (hdr_h < hud.h) {
             try batch.pushSolid(allocator, .{ .x = hud.x, .y = hud.y + hdr_h - 1, .w = hud.w, .h = 1 }, theme.divider);
         }

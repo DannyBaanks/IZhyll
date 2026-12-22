@@ -376,6 +376,20 @@ fn collectPaneCards(allocator: std.mem.Allocator, mgr: *term_session.SessionMana
     return cards;
 }
 
+/// Where terminal cells go: the content area minus a margin, so text never touches the edges.
+fn terminalArea(content: ui_types.RectPx) ui_types.RectPx {
+    const pad_x: i32 = if (content.w >= 160) 8 else 0;
+    const pad_y: i32 = if (content.h >= 100) 6 else 0;
+    return .{ .x = content.x + pad_x, .y = content.y + pad_y, .w = content.w - 2 * pad_x, .h = content.h - 2 * pad_y };
+}
+
+/// Pane frame, drawn in the margin around the cells instead of over them.
+fn paneFrame(cells: ui_types.RectPx, cell_w: i32) ui_types.RectPx {
+    const grow_x = std.math.clamp(@divTrunc(cell_w, 2), 0, 6);
+    const grow_y: i32 = 4;
+    return .{ .x = cells.x - grow_x, .y = cells.y - grow_y, .w = cells.w + 2 * grow_x, .h = cells.h + 2 * grow_y };
+}
+
 fn syncPaneSizesForLayout(
     mgr: *term_session.SessionManager,
     layout: *const ui_chrome.ChromeLayout,
@@ -386,8 +400,8 @@ fn syncPaneSizesForLayout(
     const cell_vp = term_mux.Rect{
         .x = 0,
         .y = 0,
-        .w = @intCast(@max(2, @divTrunc(layout.content_rect.w, cell_w))),
-        .h = @intCast(@max(1, @divTrunc(layout.content_rect.h, cell_h))),
+        .w = @intCast(@max(2, @divTrunc(terminalArea(layout.content_rect).w, cell_w))),
+        .h = @intCast(@max(1, @divTrunc(terminalArea(layout.content_rect).h, cell_h))),
     };
     try mgr.syncLayoutSizes(cell_vp, 1);
 }
@@ -461,8 +475,8 @@ fn hitTestPaneCell(
     x_px: i32,
     y_px: i32,
 ) ?PaneCellHit {
-    const content = layout.content_rect;
-    if (!content.contains(x_px, y_px)) return null;
+    if (!layout.content_rect.contains(x_px, y_px)) return null;
+    const content = terminalArea(layout.content_rect);
     const cell_w: i32 = @max(1, @as(i32, metrics.width_px));
     const cell_h: i32 = @max(1, @as(i32, metrics.height_px));
     const viewport_cells = term_mux.Rect{
@@ -481,7 +495,10 @@ fn hitTestPaneCell(
             .w = @as(i32, pane_layout.rect.w) * cell_w,
             .h = @as(i32, pane_layout.rect.h) * cell_h,
         };
-        if (!px_rect.contains(x_px, y_px)) continue;
+        // The outer margin belongs to the nearest cell; gaps between panes to none.
+        const near_x = std.math.clamp(x_px, content.x, content.x + viewport_cells.w * cell_w - 1);
+        const near_y = std.math.clamp(y_px, content.y, content.y + viewport_cells.h * cell_h - 1);
+        if (!px_rect.contains(near_x, near_y)) continue;
         const pane = mgr.paneById(pane_layout.pane_id) orelse continue;
         const max_col: i32 = @max(0, @as(i32, pane.emu.grid.cols) - 1);
         const max_row: i32 = @max(0, @as(i32, pane.emu.grid.rows) - 1);
@@ -495,6 +512,32 @@ fn hitTestPaneCell(
         };
     }
     return null;
+}
+
+/// "Workspace N" with the lowest number not in use.
+fn nextWorkspaceName(allocator: std.mem.Allocator, mgr: *term_session.SessionManager, buf: *[32]u8) []const u8 {
+    const open = mgr.mux.listWorkspaces(allocator) catch return "Workspace";
+    defer allocator.free(open);
+    var n: usize = 1;
+    search: while (true) : (n += 1) {
+        const name = std.fmt.bufPrint(buf, "Workspace {d}", .{n}) catch return "Workspace";
+        for (open) |ws| if (std.mem.eql(u8, ws.name, name)) continue :search;
+        return name;
+    }
+}
+
+/// The directory the pane's shell is in now, with $HOME shortened to `~`.
+fn paneCwd(pid: i32, buf: *[std.fs.max_path_bytes]u8) ?[]const u8 {
+    var link_buf: [64]u8 = undefined;
+    const link = std.fmt.bufPrintZ(&link_buf, "/proc/{d}/cwd", .{pid}) catch return null;
+    const rc = std.os.linux.readlink(link.ptr, buf, buf.len);
+    if (std.os.linux.errno(rc) != .SUCCESS or rc == 0) return null;
+    const cwd = buf[0..rc];
+    const home = std.mem.span(std.c.getenv("HOME") orelse return cwd);
+    if (home.len < 2 or !std.mem.startsWith(u8, cwd, home)) return cwd;
+    if (cwd.len > home.len and cwd[home.len] != '/') return cwd;
+    buf[home.len - 1] = '~';
+    return buf[home.len - 1 .. rc];
 }
 
 fn executePaletteAction(
@@ -515,7 +558,9 @@ fn executePaletteAction(
         .new_workspace => {
             const argv = spawnCommandArgv(allocator, shell_bin, base_security, null) catch return;
             defer allocator.free(argv);
-            _ = mgr.spawnWorkspace("Workspace", base_security, .{ .argv = argv, .cols = init_cols, .rows = init_rows }) catch {};
+            var name_buf: [32]u8 = undefined;
+            const name = nextWorkspaceName(allocator, mgr, &name_buf);
+            _ = mgr.spawnWorkspace(name, base_security, .{ .argv = argv, .cols = init_cols, .rows = init_rows }) catch {};
         },
         .split_vertical => {
             const argv = spawnCommandArgv(allocator, shell_bin, base_security, null) catch return;
@@ -666,7 +711,7 @@ fn buildFrameBatch(
     );
     const cell_w: i32 = @max(1, @as(i32, metrics.width_px));
     const cell_h: i32 = @max(1, @as(i32, metrics.height_px));
-    const content = layout.content_rect;
+    const content = terminalArea(layout.content_rect);
 
     // 1. Render visible split panes in content_rect
     const viewport_cells = term_mux.Rect{
@@ -691,8 +736,9 @@ fn buildFrameBatch(
             (if (meta.unread_alert) ui.theme.alert_red else if (pane_layout.focused) ui.theme.divider_focused else ui.theme.divider)
         else
             ui.theme.divider;
-        if (layouts.len > 1 or pane_layout.focused) {
-            try batch.pushSplitBorder(allocator, px_rect, if (pane_layout.focused) 2 else 1, border_col);
+        const alert = if (mgr.mux.paneMeta(pane_layout.pane_id)) |meta| meta.unread_alert else false;
+        if (layouts.len > 1 or alert) {
+            try batch.pushSplitBorder(allocator, paneFrame(px_rect, cell_w), if (pane_layout.focused) 2 else 1, border_col);
         }
 
         const grid = &pane.emu.grid;
@@ -773,9 +819,10 @@ fn buildFrameBatch(
     const focused_id = mgr.mux.activePaneId();
     const fpane = mgr.paneById(focused_id);
     const fmeta = mgr.mux.paneMeta(focused_id);
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
     const status = ui_chrome.StatusBarInfo{
         .mode_tag = if (fmeta) |m| modeTag(m.security.mode) else "RO",
-        .cwd_short = if (fmeta) |m| (if (m.security.workspace_root.len > 0) m.security.workspace_root else ".") else ".",
+        .cwd_short = (if (fpane) |p| paneCwd(p.telemetry.pid, &cwd_buf) else null) orelse ".",
         .git_branch = "",
         .rss_mib = if (fpane) |p| p.telemetry.rss_kib / 1024 else 0,
         .ok_count = if (fpane) |p| p.telemetry.total_receipts -| p.telemetry.denied_count else 0,
@@ -806,6 +853,7 @@ fn buildFrameBatch(
 
     // 4. Fuzzy Command Palette Overlay (`Ctrl+Shift+P`)
     if (palette_state.open) {
+        batch.beginOverlay();
         var pal_texts: std.ArrayList(ui_palette.OverlayText) = .empty;
         defer ui_palette.freeTexts(allocator, &pal_texts);
         try ui_palette.emitOverlay(allocator, batch, &pal_texts, palette_state, win_w, win_h, &ui.theme, metrics);
@@ -878,8 +926,8 @@ pub fn main(init: std.process.Init) !void {
         ui.hud_width_px,
         metrics,
     );
-    const init_cols: u16 = @intCast(@max(20, @divTrunc(init_layout.content_rect.w, @max(1, @as(i32, metrics.width_px)))));
-    const init_rows: u16 = @intCast(@max(6, @divTrunc(init_layout.content_rect.h, @max(1, @as(i32, metrics.height_px)))));
+    const init_cols: u16 = @intCast(@max(20, @divTrunc(terminalArea(init_layout.content_rect).w, @max(1, @as(i32, metrics.width_px)))));
+    const init_rows: u16 = @intCast(@max(6, @divTrunc(terminalArea(init_layout.content_rect).h, @max(1, @as(i32, metrics.height_px)))));
 
     const init_argv = if (cli.agent_preset) |preset| blk: {
         if (cli.command) |cmd| {
@@ -1242,8 +1290,11 @@ pub fn main(init: std.process.Init) !void {
                                 target.emu.grid.scrollView(if (m.button == .wheel_up) wheel_lines else -wheel_lines);
                             } else {
                                 var seq_buf: [64]u8 = undefined;
-                                const col: u16 = @intCast(@max(1, @divTrunc(m.x_px - cur_layout.content_rect.x, @max(1, @as(i32, metrics.width_px))) + 1));
-                                const row: u16 = @intCast(@max(1, @divTrunc(m.y_px - cur_layout.content_rect.y, @max(1, @as(i32, metrics.height_px))) + 1));
+                                // Cell inside the pane that asked for the mouse, not inside the window.
+                                const hit = hitTestPaneCell(allocator, &mgr, &cur_layout, metrics, m.x_px, m.y_px) orelse continue;
+                                if (hit.pane_id != fpane.id) continue;
+                                const col = hit.col + 1;
+                                const row = hit.row + 1;
                                 const seq = term_keyboard.encodeMouse(.{
                                     .button = if (m.button == .wheel_up) .wheel_up else .wheel_down,
                                     .col = col,
