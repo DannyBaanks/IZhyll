@@ -25,6 +25,16 @@ pub const PaneRuntime = struct {
     emu: emulator.Emulator,
     telemetry: watcher.PaneTelemetry,
     eof: bool = false,
+    /// Started with `-c`: the pane runs a program and never shows a prompt.
+    runs_command: bool = false,
+
+    fn foreground(self: *const PaneRuntime) watcher.Foreground {
+        const term = self.pty_session.terminal() orelse return .prompt;
+        if (term.line_mode) return .command;
+        const shell = self.pty_session.child_pid;
+        if (self.runs_command or term.pgrp != shell or watcher.hasChildInOwnGroup(shell)) return .interactive;
+        return .prompt;
+    }
 
     pub fn deinit(self: *PaneRuntime, allocator: std.mem.Allocator) void {
         self.pty_session.close();
@@ -78,7 +88,12 @@ pub const SessionManager = struct {
     epoll: pty.EpollMux,
     panes: std.ArrayList(PaneRuntime) = .empty,
     scrollback_lines: u32,
-    idle_after_ms: i64 = 1500,
+    /// Silence after which an interactive program counts as waiting.
+    quiet_after_ms: i64 = 1500,
+    /// Time of the last `pump`, for events that arrive between pumps.
+    clock_ms: i64 = 0,
+    /// Set when a pane changes activity without printing; the UI clears it.
+    activity_changed: bool = false,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -135,6 +150,9 @@ pub const SessionManager = struct {
             .pty_session = session,
             .emu = emu,
             .telemetry = watcher.PaneTelemetry.init(pane_id, session.child_pid),
+            .runs_command = for (spawn_opts.argv) |arg| {
+                if (std.mem.eql(u8, arg, "-c")) break true;
+            } else false,
         });
     }
 
@@ -172,6 +190,7 @@ pub const SessionManager = struct {
 
     pub fn sendInput(self: *SessionManager, pane_id: u32, bytes: []const u8) !void {
         const pane = self.paneById(pane_id) orelse return error.PaneNotFound;
+        pane.telemetry.noteInput(self.clock_ms);
         try pane.pty_session.writeAll(bytes);
     }
 
@@ -197,6 +216,7 @@ pub const SessionManager = struct {
     /// Drains ready PTY output via epoll, feeds the VT emulator, returns any
     /// emulator queries (DSR/DA1) back to the PTY, and updates telemetry.
     pub fn pump(self: *SessionManager, timeout_ms: i32, now_ms: i64) !usize {
+        self.clock_ms = now_ms;
         var events: [32]pty.EpollEvent = undefined;
         const ready = try self.epoll.wait(&events, timeout_ms);
         var total_bytes: usize = 0;
@@ -271,7 +291,9 @@ pub const SessionManager = struct {
                     pane.telemetry.trash_count = watcher.countTrashItems(self.allocator, meta.security.workspace_root) catch 0;
                 }
             }
-            pane.telemetry.tickActivity(now_ms, self.idle_after_ms);
+            const before = pane.telemetry.activity;
+            pane.telemetry.tickActivity(now_ms, self.quiet_after_ms, pane.foreground());
+            if (pane.telemetry.activity != before) self.activity_changed = true;
         }
     }
 
@@ -534,4 +556,56 @@ test "pump returns under continuous output" {
         total += got;
     }
     try std.testing.expect(total > 0);
+}
+
+fn expectActivity(mgr: *SessionManager, now_ms: *i64, want: watcher.AgentActivity) !void {
+    for (0..200) |_| {
+        _ = try mgr.pump(20, now_ms.*);
+        now_ms.* += 20;
+        if (mgr.panes.items[0].telemetry.activity == want) return;
+    }
+    try std.testing.expectEqual(want, mgr.panes.items[0].telemetry.activity);
+}
+
+test "activity follows what holds the terminal, not what gets printed" {
+    // `bash -i` stands in for izhyll: readline prompt plus job control.
+    var mgr = try SessionManager.init(std.testing.allocator, "Act", .{ .mode = .readonly }, .{
+        .argv = &.{ "/bin/bash", "--norc", "--noprofile", "-i" },
+        .cols = 80,
+        .rows = 24,
+    }, 100);
+    defer mgr.deinit();
+    mgr.quiet_after_ms = 200;
+    var now_ms: i64 = 1000;
+    try expectActivity(&mgr, &now_ms, .idle);
+
+    try mgr.sendInput(1, "echo typing");
+    for (0..15) |_| {
+        _ = try mgr.pump(20, now_ms);
+        now_ms += 20;
+        try std.testing.expectEqual(watcher.AgentActivity.idle, mgr.panes.items[0].telemetry.activity);
+    }
+    try mgr.sendInput(1, "\x15sleep 30\n");
+    mgr.activity_changed = false;
+    try expectActivity(&mgr, &now_ms, .working);
+    try std.testing.expect(mgr.activity_changed);
+    try mgr.sendInput(1, "\x03");
+    try expectActivity(&mgr, &now_ms, .idle);
+
+    // Password-style prompt: line mode without echo is waiting for the user.
+    try mgr.sendInput(1, "stty -echo; sleep 30\n");
+    try expectActivity(&mgr, &now_ms, .waiting_input);
+    try mgr.sendInput(1, "\x03");
+    try expectActivity(&mgr, &now_ms, .idle);
+
+    // izhyll runs foreground commands in its own process group, like `set +m`.
+    // A background job (own group) does not count.
+    try mgr.sendInput(1, "sleep 30 & set +m\n");
+    for (0..20) |_| {
+        _ = try mgr.pump(20, now_ms);
+        now_ms += 20;
+    }
+    try expectActivity(&mgr, &now_ms, .idle);
+    try mgr.sendInput(1, "stty -icanon -echo; sleep 30\n");
+    try expectActivity(&mgr, &now_ms, .waiting_input);
 }

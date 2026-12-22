@@ -12,6 +12,7 @@ const term_mux = @import("term/mux.zig");
 const term_pty = @import("term/pty.zig");
 const term_session = @import("term/session.zig");
 const term_watcher = @import("term/agent_watcher.zig");
+const term_git = @import("term/git_head.zig");
 const ui_types = @import("ui/types.zig");
 const font_atlas = @import("ui/font_atlas.zig");
 const term_unicode = @import("term/unicode.zig");
@@ -530,18 +531,22 @@ fn nextWorkspaceName(allocator: std.mem.Allocator, mgr: *term_session.SessionMan
     }
 }
 
-/// The directory the pane's shell is in now, with $HOME shortened to `~`.
-fn paneCwd(pid: i32, buf: *[std.fs.max_path_bytes]u8) ?[]const u8 {
+/// The directory the pane's shell is in now.
+fn paneCwd(pid: i32, buf: *[std.fs.max_path_bytes]u8) ?[]u8 {
     var link_buf: [64]u8 = undefined;
     const link = std.fmt.bufPrintZ(&link_buf, "/proc/{d}/cwd", .{pid}) catch return null;
     const rc = std.os.linux.readlink(link.ptr, buf, buf.len);
     if (std.os.linux.errno(rc) != .SUCCESS or rc == 0) return null;
-    const cwd = buf[0..rc];
+    return buf[0..rc];
+}
+
+/// `cwd` with $HOME shortened to `~`, in place.
+fn shortenHome(cwd: []u8) []const u8 {
     const home = std.mem.span(std.c.getenv("HOME") orelse return cwd);
     if (home.len < 2 or !std.mem.startsWith(u8, cwd, home)) return cwd;
     if (cwd.len > home.len and cwd[home.len] != '/') return cwd;
-    buf[home.len - 1] = '~';
-    return buf[home.len - 1 .. rc];
+    cwd[home.len - 1] = '~';
+    return cwd[home.len - 1 ..];
 }
 
 fn executePaletteAction(
@@ -824,10 +829,13 @@ fn buildFrameBatch(
     const fpane = mgr.paneById(focused_id);
     const fmeta = mgr.mux.paneMeta(focused_id);
     var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = if (fpane) |p| paneCwd(p.telemetry.pid, &cwd_buf) else null;
+    var branch_buf: [term_git.max_name_bytes]u8 = undefined;
+    const branch = if (cwd) |dir| term_git.branch(dir, &branch_buf) else null; // before shortenHome edits it
     const status = ui_chrome.StatusBarInfo{
         .mode_tag = if (fmeta) |m| modeTag(m.security.mode) else "RO",
-        .cwd_short = (if (fpane) |p| paneCwd(p.telemetry.pid, &cwd_buf) else null) orelse ".",
-        .git_branch = "",
+        .cwd_short = if (cwd) |dir| shortenHome(dir) else ".",
+        .git_branch = branch orelse "",
         .rss_mib = if (fpane) |p| p.telemetry.rss_kib / 1024 else 0,
         .ok_count = if (fpane) |p| p.telemetry.total_receipts -| p.telemetry.denied_count else 0,
         .denied_count = if (fpane) |p| p.telemetry.denied_count else 0,
@@ -991,7 +999,8 @@ pub fn main(init: std.process.Init) !void {
         }
 
         const bytes_read = try mgr.pump(if (needs_redraw) 1 else 16, now_ms);
-        if (bytes_read > 0) needs_redraw = true;
+        if (bytes_read > 0 or mgr.activity_changed) needs_redraw = true;
+        mgr.activity_changed = false;
 
         // Dispatch OSC 52 clipboard writes and OSC 9/777 desktop notifications once per event
         for (mgr.panes.items) |*pane| {

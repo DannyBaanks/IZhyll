@@ -136,7 +136,8 @@ python3 -I ops/package_deb.py --version 1.0.0 --out dist/izhyll-console_1.0.0_am
 
 - **Atajos de `izhyll-console`**: `Ctrl+Shift+P` (Command Palette difusa), `Ctrl+Shift+A` (Agent HUD con recibos SHA-256 en vivo y botón `[Undo N]`), `Ctrl+Shift+B` (rotar barra `sidebar_left → sidebar_right → bottom → hidden` zen), `Ctrl+Shift+D`/`E` (splits vertical/horizontal), `Ctrl+Shift+T` (nuevo workspace), `Ctrl+Shift+Z` (zoom), `Ctrl+Shift+U` (`undo` safe-trash). Historial de pantalla: rueda del ratón, `Shift+RePág`/`AvPág` y `Ctrl+Shift+Inicio`/`Fin`; al escribir vuelve al final (`Shift+rueda` si el programa captura el ratón).
 - **Prompt**: la ruta sale en color y el código de error (`!1`) en rojo. `NO_COLOR=1` lo deja sin color e `IZHYLL_PROMPT` cambia el nombre.
-- **Barra inferior**: `Undo (N)` aparece solo si la papelera tiene algo; los contadores de recibos, solo si hay alguno.
+- **Barra inferior**: muestra la carpeta y, si es un repositorio, la rama de git (o el commit corto si no hay rama). `Undo (N)` aparece solo si la papelera tiene algo; los contadores de recibos, solo si hay alguno.
+- **Estado de cada panel**: `idle` (la shell espera en el prompt), `working` (hay un comando corriendo, aunque no imprima nada), `waiting` (un agente, editor o petición de contraseña lleva 1.5 s callado: probablemente te espera a ti), `denied` y `exited`.
 - **Hot-reload**: edita `~/.config/izhyll/ui.json` (temas `midnight`/`nebius`/`nord`/`gruvbox`/`paper`, `tab_position`, fuente) y la consola recarga en vivo sin cerrar tus sesiones.
 - **Builtins diarios 1:1 (M5)**: `source`/`.`, `eval`, `exec`, `shift`, `read [-r -p -n]`, `printf`, `type`, `command`, `local` en funciones, `[[ ... ]]` con glob `==` y regex Thompson-NFA `=~` (`$BASH_REMATCH_0..N`), `"$@"` sin word-splitting, e historial persistente en `~/.local/share/izhyll/history` con redacción automática de credenciales (también en `--readonly`; una línea que empieza con espacio no se guarda).
 

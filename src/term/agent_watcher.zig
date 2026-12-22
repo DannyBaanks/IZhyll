@@ -10,6 +10,20 @@ pub const AgentActivity = enum {
     exited,
 };
 
+/// Who owns the pane's terminal right now.
+pub const Foreground = enum {
+    /// The shell is waiting at its prompt.
+    prompt,
+    /// A command runs with the terminal in line mode (build, sleep, loop).
+    command,
+    /// A program reads keys itself (agent, editor, password prompt): it works
+    /// while it prints and waits for the user when it goes quiet.
+    interactive,
+};
+
+/// Output this soon after a key press is taken as its echo.
+const echo_window_ms: i64 = 150;
+
 pub const Alert = struct {
     seq: u64,
     timestamp_ms: i64,
@@ -36,6 +50,7 @@ pub const PaneTelemetry = struct {
     last_alert: ?Alert = null,
     trash_count: u32 = 0,
     last_output_ms: i64 = 0,
+    last_input_ms: ?i64 = null,
     receipt_offset: u64 = 0,
     exit_code: ?u8 = null,
 
@@ -49,8 +64,8 @@ pub const PaneTelemetry = struct {
 
     pub fn noteOutput(self: *PaneTelemetry, now_ms: i64) void {
         if (self.activity == .exited) return;
+        if (self.last_input_ms) |typed| if (now_ms -| typed < echo_window_ms) return;
         self.last_output_ms = now_ms;
-        self.activity = .working;
     }
 
     pub fn markExited(self: *PaneTelemetry, code: u8) void {
@@ -64,29 +79,54 @@ pub const PaneTelemetry = struct {
         if (self.activity == .policy_denied) self.activity = .idle;
     }
 
-    /// With no output, a pane first becomes input-waiting, then idle after
-    /// twice the configured idle interval. A new output event returns it to
-    /// working. Exit and denial states remain visible until explicitly changed.
-    pub fn tickActivity(self: *PaneTelemetry, now_ms: i64, idle_after_ms: i64) void {
-        if (self.activity == .exited or self.activity == .policy_denied) return;
-        if (self.last_output_ms == 0 or idle_after_ms <= 0 or now_ms <= self.last_output_ms) {
-            if (self.last_output_ms == 0 or idle_after_ms <= 0) self.activity = .idle;
-            return;
-        }
+    /// The user typed: the echo that follows is not the program working.
+    pub fn noteInput(self: *PaneTelemetry, now_ms: i64) void {
+        self.last_input_ms = now_ms;
+    }
 
-        const elapsed = now_ms - self.last_output_ms;
-        const idle_at = @as(u64, @intCast(idle_after_ms));
-        const idle_after_twice = std.math.mul(u64, idle_at, 2) catch std.math.maxInt(u64);
-        const elapsed_u: u64 = @intCast(elapsed);
-        if (elapsed_u >= idle_after_twice) {
-            self.activity = .idle;
-        } else if (elapsed_u >= idle_at) {
-            self.activity = .waiting_input;
-        } else {
-            self.activity = .working;
-        }
+    /// Exit and denial states remain visible until explicitly changed.
+    pub fn tickActivity(self: *PaneTelemetry, now_ms: i64, quiet_after_ms: i64, foreground: Foreground) void {
+        if (self.activity == .exited or self.activity == .policy_denied) return;
+        self.activity = switch (foreground) {
+            .prompt => .idle,
+            .command => .working,
+            .interactive => if (self.last_output_ms != 0 and now_ms -| self.last_output_ms < quiet_after_ms)
+                .working
+            else
+                .waiting_input,
+        };
     }
 };
+
+/// Whether `pid` has a direct child in its own process group. izhyll keeps
+/// foreground commands there; background jobs get a group of their own.
+pub fn hasChildInOwnGroup(pid: i32) bool {
+    var path_buf: [64]u8 = undefined;
+    var list_buf: [4096]u8 = undefined;
+    const children = readProc(std.fmt.bufPrintZ(&path_buf, "/proc/{d}/task/{d}/children", .{ pid, pid }) catch return false, &list_buf);
+    var it = std.mem.tokenizeScalar(u8, children, ' ');
+    while (it.next()) |child| {
+        var stat_buf: [512]u8 = undefined;
+        const stat = readProc(std.fmt.bufPrintZ(&path_buf, "/proc/{s}/stat", .{child}) catch continue, &stat_buf);
+        // "pid (comm) state ppid pgrp ...", and comm may contain anything.
+        const comm_end = std.mem.lastIndexOfScalar(u8, stat, ')') orelse continue;
+        var fields = std.mem.tokenizeScalar(u8, stat[comm_end + 1 ..], ' ');
+        _ = fields.next();
+        _ = fields.next();
+        const pgrp = std.fmt.parseInt(i32, fields.next() orelse continue, 10) catch continue;
+        if (pgrp == pid) return true;
+    }
+    return false;
+}
+
+fn readProc(path: [:0]const u8, buf: []u8) []const u8 {
+    const opened = linux.open(path.ptr, .{ .CLOEXEC = true }, 0);
+    if (linux.errno(opened) != .SUCCESS) return "";
+    const fd: i32 = @intCast(opened);
+    defer _ = linux.close(fd);
+    const n = linux.read(fd, buf.ptr, buf.len);
+    return if (linux.errno(n) == .SUCCESS) buf[0..n] else "";
+}
 
 /// Read resident set size in KiB from `/proc/<pid>/statm`.
 pub fn readProcRssKib(pid: i32) u64 {
@@ -481,14 +521,27 @@ test "receipt tailer parses real izhyll receipt schema with extra fields" {
 
 test "telemetry activity transitions and compact status formatting" {
     var telemetry = PaneTelemetry.init(11, 3456);
+    // Output at the prompt (echo, prompt redraw) is not work.
     telemetry.noteOutput(100);
-    try std.testing.expectEqual(AgentActivity.working, telemetry.activity);
-    telemetry.tickActivity(150, 100);
-    try std.testing.expectEqual(AgentActivity.working, telemetry.activity);
-    telemetry.tickActivity(200, 100);
-    try std.testing.expectEqual(AgentActivity.waiting_input, telemetry.activity);
-    telemetry.tickActivity(300, 100);
+    telemetry.tickActivity(100, 100, .prompt);
     try std.testing.expectEqual(AgentActivity.idle, telemetry.activity);
+    // A silent command is.
+    telemetry.tickActivity(90_000, 100, .command);
+    try std.testing.expectEqual(AgentActivity.working, telemetry.activity);
+    // An interactive program works while it prints, then waits.
+    telemetry.noteOutput(90_000);
+    telemetry.tickActivity(90_099, 100, .interactive);
+    try std.testing.expectEqual(AgentActivity.working, telemetry.activity);
+    telemetry.tickActivity(90_100, 100, .interactive);
+    try std.testing.expectEqual(AgentActivity.waiting_input, telemetry.activity);
+    // Typing into it does not count as output; what it prints later does.
+    telemetry.noteInput(91_000);
+    telemetry.noteOutput(91_010);
+    telemetry.tickActivity(91_010, 100, .interactive);
+    try std.testing.expectEqual(AgentActivity.waiting_input, telemetry.activity);
+    telemetry.noteOutput(91_000 + echo_window_ms);
+    telemetry.tickActivity(91_000 + echo_window_ms, 100, .interactive);
+    try std.testing.expectEqual(AgentActivity.working, telemetry.activity);
 
     telemetry.total_receipts = 13;
     telemetry.denied_count = 1;

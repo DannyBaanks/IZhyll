@@ -187,6 +187,23 @@ pub const PtySession = struct {
         _ = linux.kill(-self.child_pid, .WINCH);
     }
 
+    pub const Terminal = struct {
+        /// Process group in the foreground.
+        pgrp: i32,
+        /// Kernel line editing with echo: nobody is reading single keys.
+        line_mode: bool,
+    };
+
+    /// State of the slave side, as seen through the master.
+    pub fn terminal(self: *const PtySession) ?Terminal {
+        if (self.closed) return null;
+        var pgrp: linux.pid_t = 0;
+        if (linux.errno(linux.tcgetpgrp(self.master_fd, &pgrp)) != .SUCCESS) return null;
+        var tio: linux.termios = undefined;
+        if (linux.errno(linux.tcgetattr(self.master_fd, &tio)) != .SUCCESS) return null;
+        return .{ .pgrp = pgrp, .line_mode = tio.lflag.ICANON and tio.lflag.ECHO };
+    }
+
     pub fn pollExit(self: *PtySession) ?ExitStatus {
         if (self.closed or self.child_pid <= 0) return null;
         var status: u32 = 0;
