@@ -221,7 +221,8 @@ pub const RenderBatch = struct {
         fg: types.Rgba,
     ) !void {
         if (glyph.width == 0 or glyph.height == 0 or atlas_w == 0 or atlas_h == 0) return;
-        const rgba = fg.toNorm();
+        // Color glyphs keep their own colors; only the alpha (dim text) applies.
+        const rgba = (if (glyph.is_color) types.Rgba{ .r = 255, .g = 255, .b = 255, .a = fg.a } else fg).toNorm();
         const top = cell_y + @as(i32, metrics.ascender_px) - @as(i32, glyph.bearing_y);
         try self.glyphs.append(allocator, .{
             .x = @floatFromInt(cell_x + @as(i32, glyph.bearing_x)),
@@ -480,11 +481,11 @@ pub const GlRenderer = struct {
         self.* = undefined;
     }
 
-    pub fn uploadAtlasR8(self: *GlRenderer, width: u16, height: u16, pixels: []const u8) void {
+    pub fn uploadAtlas(self: *GlRenderer, width: u16, height: u16, pixels: []const u8) void {
         self.gl.active_texture(GL_TEXTURE0);
         self.gl.bind_texture(GL_TEXTURE_2D, self.atlas_texture);
         self.gl.pixel_store_i(GL_UNPACK_ALIGNMENT, 1);
-        self.gl.tex_image_2d(GL_TEXTURE_2D, 0, GL_R8, width, height, 0, GL_RED, GL_UNSIGNED_BYTE, pixels.ptr);
+        self.gl.tex_image_2d(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.ptr);
     }
 
     pub fn render(self: *GlRenderer, viewport_w: u32, viewport_h: u32, clear_color: types.Rgba, batch: *const RenderBatch) void {
@@ -584,8 +585,8 @@ const GL_FLOAT = 0x1406;
 const GL_LINEAR = 0x2601;
 const GL_LINK_STATUS = 0x8B82;
 const GL_ONE_MINUS_SRC_ALPHA = 0x0303;
-const GL_RED = 0x1903;
-const GL_R8 = 0x8229;
+const GL_RGBA = 0x1908;
+const GL_RGBA8 = 0x8058;
 const GL_SRC_ALPHA = 0x0302;
 const GL_STREAM_DRAW = 0x88E0;
 const GL_TEXTURE0 = 0x84C0;

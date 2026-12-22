@@ -14,6 +14,7 @@ const term_session = @import("term/session.zig");
 const term_watcher = @import("term/agent_watcher.zig");
 const ui_types = @import("ui/types.zig");
 const font_atlas = @import("ui/font_atlas.zig");
+const term_unicode = @import("term/unicode.zig");
 const gl_renderer = @import("ui/gl_renderer.zig");
 const window_mod = @import("ui/window.zig");
 const ui_config = @import("ui/config.zig");
@@ -312,12 +313,15 @@ fn drawTextRun(
     var view = std.unicode.Utf8View.initUnchecked(text);
     var it = view.iterator();
     while (it.nextCodepoint()) |cp| {
-        if (x + @as(i32, metrics.width_px) > start_x + max_width_px) break;
+        const cells = term_unicode.charWidth(cp);
+        if (cells == 0) continue;
+        const advance = @as(i32, metrics.width_px) * cells;
+        if (x + advance > start_x + max_width_px) break;
         if (cp != ' ') {
-            const glyph = atlas.getOrRasterizeCodepoint(cp, bold) catch continue;
+            const glyph = atlas.getOrRasterizeCell(cp, bold, cells) catch continue;
             try batch.pushGlyph(allocator, x, start_y, metrics, glyph, atlas.atlas_width, atlas.atlas_height, color);
         }
-        x += @as(i32, metrics.width_px);
+        x += advance;
     }
 }
 
@@ -774,7 +778,7 @@ fn buildFrameBatch(
                 if (!cell.style.flags.hidden and cell.codepoint != ' ' and cell.codepoint != 0) {
                     const drew_box = try batch.pushBoxDrawing(allocator, cell.codepoint, cx, cy, metrics, fg);
                     if (!drew_box) {
-                        const glyph = atlas.getOrRasterizeCodepoint(cell.codepoint, cell.style.flags.bold) catch continue;
+                        const glyph = atlas.getOrRasterizeCell(cell.codepoint, cell.style.flags.bold, if (cell.style.flags.wide_lead) 2 else 1) catch continue;
                         try batch.pushGlyph(allocator, cx, cy, metrics, glyph, atlas.atlas_width, atlas.atlas_height, fg);
                     }
                 }
@@ -914,6 +918,7 @@ pub fn main(init: std.process.Init) !void {
     });
     defer atlas.deinit();
     const metrics = atlas.cellMetrics();
+    var atlas_generation = atlas.generation;
 
     const initial_size = win.drawableSize();
     const init_layout = ui_chrome.computeLayout(
@@ -1313,8 +1318,13 @@ pub fn main(init: std.process.Init) !void {
         const focused_sync = if (mgr.paneById(mgr.mux.activePaneId())) |fp| fp.emu.modes.sync_output else false;
         if ((needs_redraw and !focused_sync) or cli.smoke_frames != null) {
             try buildFrameBatch(allocator, &batch, &mgr, &atlas, metrics, &ui, &palette_state, &hud_state, @intCast(win_w), @intCast(win_h));
+            // Growing the atlas moves the texture coordinates of quads already in the batch.
+            while (atlas.generation != atlas_generation) {
+                atlas_generation = atlas.generation;
+                try buildFrameBatch(allocator, &batch, &mgr, &atlas, metrics, &ui, &palette_state, &hud_state, @intCast(win_w), @intCast(win_h));
+            }
             if (atlas.dirty) {
-                renderer.uploadAtlasR8(atlas.atlas_width, atlas.atlas_height, atlas.pixels);
+                renderer.uploadAtlas(atlas.atlas_width, atlas.atlas_height, atlas.pixels);
                 atlas.clearDirty();
             }
             renderer.render(win_w, win_h, ui.theme.bg, &batch);

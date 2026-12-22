@@ -53,7 +53,7 @@ pub const CellMetrics = struct {
     underline_thickness_px: u16,
 };
 
-/// Single rasterized glyph packed inside the R8 alpha atlas texture.
+/// Single rasterized glyph packed inside the RGBA atlas texture.
 pub const AtlasGlyph = struct {
     /// Atlas UV coordinates in pixels.
     atlas_x: u16,
@@ -64,7 +64,7 @@ pub const AtlasGlyph = struct {
     bearing_x: i16,
     bearing_y: i16,
     advance_px: u16,
-    /// True if bitmap is RGBA color (e.g. color emoji); false for R8 alpha mask.
+    /// True if bitmap is RGBA color (e.g. color emoji); false for a coverage mask.
     is_color: bool = false,
 };
 
@@ -94,7 +94,7 @@ pub const GlyphQuad = extern struct {
     g: f32,
     b: f32,
     a: f32,
-    /// 0.0 = R8 alpha glyph tinted by rgba, 1.0 = RGBA color glyph (emoji).
+    /// 0.0 = coverage mask tinted by rgba, 1.0 = RGBA color glyph (emoji).
     kind: f32 = 0.0,
 };
 
