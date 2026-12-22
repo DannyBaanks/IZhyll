@@ -133,9 +133,9 @@ fn mapTabPos(pos: ui_config.TabPosition) ui_chrome.TabPosition {
 
 fn layoutName(pos: ui_chrome.TabPosition) []const u8 {
     return switch (pos) {
-        .sidebar_left => "LEFT",
-        .sidebar_right => "RIGHT",
-        .bottom => "BOTTOM",
+        .sidebar_left => "Bar left",
+        .sidebar_right => "Bar right",
+        .bottom => "Bar bottom",
         .hidden => "ZEN",
     };
 }
@@ -1236,7 +1236,8 @@ pub fn main(init: std.process.Init) !void {
                             .new_workspace => executePaletteAction(allocator, .new_workspace, &mgr, &ui, &cfg_watcher, shell_bin, cli.security, init_cols, init_rows, @intCast(win_w), @intCast(win_h), metrics),
                             .open_palette => palette_state.toggle(allocator) catch {},
                             .toggle_hud => executePaletteAction(allocator, .toggle_agent_hud, &mgr, &ui, &cfg_watcher, shell_bin, cli.security, init_cols, init_rows, @intCast(win_w), @intCast(win_h), metrics),
-                            .undo_trash => executePaletteAction(allocator, .undo_safe_trash, &mgr, &ui, &cfg_watcher, shell_bin, cli.security, init_cols, init_rows, @intCast(win_w), @intCast(win_h), metrics),
+                            // The button is hidden while the trash is empty; its area must do nothing.
+                            .undo_trash => if (mgr.paneById(mgr.mux.activePaneId())) |fpane| if (fpane.telemetry.trash_count > 0) executePaletteAction(allocator, .undo_safe_trash, &mgr, &ui, &cfg_watcher, shell_bin, cli.security, init_cols, init_rows, @intCast(win_w), @intCast(win_h), metrics),
                             .cycle_layout => executePaletteAction(allocator, .cycle_sidebar, &mgr, &ui, &cfg_watcher, shell_bin, cli.security, init_cols, init_rows, @intCast(win_w), @intCast(win_h), metrics),
                             .content => {
                                 if (hitTestPaneCell(allocator, &mgr, &cur_layout, metrics, m.x_px, m.y_px)) |hit| {

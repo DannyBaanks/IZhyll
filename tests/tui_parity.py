@@ -337,7 +337,7 @@ class TuiParityM6(unittest.TestCase):
             pty_sess.send(b"sleep 30\r")
             pty_sess.drain(0.15)
             pty_sess.send(b"\x03")
-            pty_sess.wait_for(b"!130 > ", start=mark, timeout=3.0)
+            pty_sess.wait_for_pattern(re.compile(rb"!130(?:\x1b\[0m)? > "), start=mark, timeout=3.0)
             self.assertIsNone(pty_sess.proc.poll(), "Ctrl+C must not kill interactive izhyll")
 
             # 5. Clean exit and full VT replay check at resized 132x42 geometry.

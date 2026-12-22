@@ -143,20 +143,21 @@ fn placeRightStatusButtons(
     const min_x = bar.x + pad_x;
     var cursor_x = bar.x + bar.w - pad_x;
 
-    const layout_w = @max(48, cw * 6 + 12);
+    const layout_w = @max(48, cw * 10 + 12);
     const undo_w = @max(66, cw * 8 + 12);
     const hud_w = @max(38, cw * 3 + 12);
 
     layout.layout_btn = placeRightBtn(&cursor_x, min_x, btn_y, btn_h, layout_w, btn_gap);
-    layout.undo_btn = placeRightBtn(&cursor_x, min_x, btn_y, btn_h, undo_w, btn_gap);
     layout.hud_btn = placeRightBtn(&cursor_x, min_x, btn_y, btn_h, hud_w, btn_gap);
 
     if (include_tab_actions) {
-        const cmd_w = @max(38, cw * 3 + 12);
+        const cmd_w = @max(38, cw * 8 + 12);
         const new_w = @max(28, cw * 2 + 10);
         layout.palette_btn = placeRightBtn(&cursor_x, min_x, btn_y, btn_h, cmd_w, btn_gap);
         layout.new_ws_btn = placeRightBtn(&cursor_x, min_x, btn_y, btn_h, new_w, btn_gap);
     }
+    // Last, because it is hidden most of the time and would leave a hole between the others.
+    layout.undo_btn = placeRightBtn(&cursor_x, min_x, btn_y, btn_h, undo_w, btn_gap);
 }
 
 /// Computes the exact non-overlapping chrome layout with ZERO top tabs (`content_rect.y == 0` in all modes).
@@ -305,7 +306,7 @@ pub fn computeLayout(
                     const btn_y = bar.y + btn_v_pad;
                     const min_x = bar.x + pad_x;
                     var cursor_x = bar.x + bar.w - pad_x;
-                    const cmd_w = @max(38, cw * 3 + 12);
+                    const cmd_w = @max(38, cw * 8 + 12);
                     const new_w = @max(28, cw * 2 + 10);
                     layout.palette_btn = placeRightBtn(&cursor_x, min_x, btn_y, btn_h, cmd_w, btn_gap);
                     layout.new_ws_btn = placeRightBtn(&cursor_x, min_x, btn_y, btn_h, new_w, btn_gap);
@@ -542,6 +543,13 @@ fn emitButton(
     try appendText(allocator, texts, rect.x + 6, text_y, rect.w - 12, label, fg, bold);
 }
 
+fn writeStatusInfo(out: *std.Io.Writer, status: StatusBarInfo) !void {
+    try out.writeAll(status.cwd_short);
+    if (status.git_branch.len > 0) try out.print(" ({s})", .{status.git_branch});
+    if (status.ok_count > 0) try out.print(" · {d} ok", .{status.ok_count});
+    if (status.denied_count > 0) try out.print(" · {d} denied", .{status.denied_count});
+}
+
 /// Emits crisp background rects, 1px separators, active accent bars, Landlock/activity dots,
 /// action buttons, workspace rows/chips, and bottom status rail quads + owned text runs.
 /// Emits ZERO quads and ZERO texts in `.hidden` zen mode when `hud_rect.w <= 0`.
@@ -731,7 +739,8 @@ pub fn emitChrome(
         // Compute left-side available width (stops before right-aligned status buttons).
         var right_limit = bar.x + bar.w - pad_x;
         inline for (.{ layout.hud_btn, layout.undo_btn, layout.layout_btn }) |btn| {
-            if (hasArea(btn) and btn.y >= bar.y and btn.y < bar.y + bar.h) {
+            const shown = status.trash_count > 0 or btn.x != layout.undo_btn.x;
+            if (shown and hasArea(btn) and btn.y >= bar.y and btn.y < bar.y + bar.h) {
                 right_limit = @min(right_limit, btn.x - btn_gap);
             }
         }
@@ -753,69 +762,33 @@ pub fn emitChrome(
             cursor_x += mode_pill_w + 8;
         }
 
-        // Status info text: cwd, optional branch, RAM, ok/deny counters.
+        // Status info text: cwd, optional branch, receipt counters.
         const info_max_w = right_limit - cursor_x;
         if (info_max_w >= cw * 4) {
             const info_color = if (status.has_alert or status.denied_count > 0) theme.alert_red else muted_fg;
-            if (status.git_branch.len > 0) {
-                try appendFmtText(
-                    allocator,
-                    texts,
-                    cursor_x,
-                    text_y,
-                    info_max_w,
-                    "{s} ({s}) {d} MiB ok:{d} deny:{d}",
-                    .{ status.cwd_short, status.git_branch, status.rss_mib, status.ok_count, status.denied_count },
-                    info_color,
-                    false,
-                );
-            } else {
-                try appendFmtText(
-                    allocator,
-                    texts,
-                    cursor_x,
-                    text_y,
-                    info_max_w,
-                    "{s} {d} MiB ok:{d} deny:{d}",
-                    .{ status.cwd_short, status.rss_mib, status.ok_count, status.denied_count },
-                    info_color,
-                    false,
-                );
-            }
+            // Counters appear only once there is something to count.
+            var info_buf: [1024]u8 = undefined;
+            var info = std.Io.Writer.fixed(&info_buf);
+            // Text past the buffer would not fit the bar either.
+            writeStatusInfo(&info, status) catch {};
+            try appendText(allocator, texts, cursor_x, text_y, info_max_w, info.buffered(), info_color, false);
         }
     }
 
     // 5. Action Buttons
     const new_label = if (layout.new_ws_btn.w >= cw * 5 + 8) "+ New" else "+";
     try emitButton(allocator, batch, texts, layout.new_ws_btn, new_label, subtle_bg, theme.divider, theme.fg, metrics, true);
-    try emitButton(allocator, batch, texts, layout.palette_btn, "Cmd", subtle_bg, theme.divider, theme.fg, metrics, false);
+    try emitButton(allocator, batch, texts, layout.palette_btn, "Commands", subtle_bg, theme.divider, theme.fg, metrics, false);
 
     const hud_bg = if (status.hud_open) theme.divider_focused.withAlpha(55) else subtle_bg;
     const hud_border = if (status.hud_open) theme.divider_focused else theme.divider;
     try emitButton(allocator, batch, texts, layout.hud_btn, "HUD", hud_bg, hud_border, theme.fg, metrics, status.hud_open);
 
-    if (hasArea(layout.undo_btn)) {
-        const undo_active = status.trash_count > 0;
-        const undo_bg = if (undo_active) theme.warn_amber.withAlpha(55) else subtle_bg;
-        const undo_border = if (undo_active) theme.warn_amber else theme.divider;
-        const undo_fg = if (undo_active) theme.warn_amber else muted_fg;
-        if (undo_active and layout.undo_btn.w >= cw * 8 + 8) {
-            try batch.pushSolid(allocator, layout.undo_btn, undo_bg);
-            try batch.pushSplitBorder(allocator, layout.undo_btn, 1, undo_border);
-            try appendFmtText(
-                allocator,
-                texts,
-                layout.undo_btn.x + 6,
-                layout.undo_btn.y + @divTrunc(@max(0, layout.undo_btn.h - ch), 2),
-                layout.undo_btn.w - 12,
-                "Undo ({d})",
-                .{status.trash_count},
-                undo_fg,
-                true,
-            );
-        } else {
-            try emitButton(allocator, batch, texts, layout.undo_btn, "Undo", undo_bg, undo_border, undo_fg, metrics, undo_active);
-        }
+    // Undo shows up only when the safe trash holds something to restore.
+    if (hasArea(layout.undo_btn) and status.trash_count > 0) {
+        var undo_buf: [24]u8 = undefined;
+        const undo_label = std.fmt.bufPrint(&undo_buf, "Undo ({d})", .{status.trash_count}) catch "Undo";
+        try emitButton(allocator, batch, texts, layout.undo_btn, undo_label, theme.warn_amber.withAlpha(55), theme.warn_amber, theme.warn_amber, metrics, true);
     }
 
     const layout_label = if (status.layout_name.len > 0) status.layout_name else "auto";
@@ -1089,4 +1062,21 @@ test "emitChrome emits solids, alert red indicator, and owned text runs cleanly 
         try std.testing.expect(saw_undo);
         try std.testing.expect(saw_cwd);
     }
+}
+
+test "status info leaves out empty counters" {
+    var buf: [128]u8 = undefined;
+    var out = std.Io.Writer.fixed(&buf);
+    var status = sampleStatus(false, false, 0);
+    status.cwd_short = "~/x";
+    status.git_branch = "";
+    status.ok_count = 0;
+    status.denied_count = 0;
+    try writeStatusInfo(&out, status);
+    try std.testing.expectEqualStrings("~/x", out.buffered());
+    status.ok_count = 3;
+    status.denied_count = 1;
+    out = std.Io.Writer.fixed(&buf);
+    try writeStatusInfo(&out, status);
+    try std.testing.expectEqualStrings("~/x · 3 ok · 1 denied", out.buffered());
 }

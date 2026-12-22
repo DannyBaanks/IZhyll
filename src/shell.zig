@@ -71,15 +71,48 @@ fn prompt(buf: []u8, status: u8) [:0]const u8 {
         (cwd.len == home.len or cwd[home.len] == '/');
     const prefix = if (short) "~" else "";
     const dir = if (short) cwd[home.len..] else cwd;
-    const text = if (status == 0)
-        std.fmt.bufPrintZ(buf, "{s} [{s}{s}] > ", .{ label, prefix, dir }) catch return "IZhyll > "
-    else
-        std.fmt.bufPrintZ(buf, "{s} [{s}{s}] !{d} > ", .{ label, prefix, dir, status }) catch return "IZhyll > ";
-    // Neither filenames nor a custom prompt may inject terminal escapes.
-    for (text) |*ch| if (ch.* < 32 or ch.* == 127) {
-        ch.* = '?';
-    };
-    return text;
+    const term = host.env("TERM") orelse "dumb";
+    const no_color = host.env("NO_COLOR") orelse "";
+    const color = no_color.len == 0 and !std.mem.eql(u8, term, "dumb");
+    var out = std.Io.Writer.fixed(buf);
+    writePrompt(&out, label, prefix, dir, status, color) catch return "IZhyll > ";
+    return out.buffered()[0 .. out.end - 1 :0];
+}
+
+/// `label [dir] !status > ` plus a final NUL. Readline needs \x01 and \x02 around
+/// escapes to know they take no columns.
+fn writePrompt(out: *std.Io.Writer, label: []const u8, prefix: []const u8, dir: []const u8, status: u8, color: bool) !void {
+    const reset = if (color) "\x01\x1b[0m\x02" else "";
+    try writePlain(out, label);
+    try out.writeAll(" [");
+    if (color) try out.writeAll("\x01\x1b[36m\x02");
+    try out.writeAll(prefix);
+    try writePlain(out, dir);
+    try out.writeAll(reset);
+    try out.writeAll("]");
+    if (status != 0) {
+        try out.writeAll(" ");
+        if (color) try out.writeAll("\x01\x1b[1;31m\x02");
+        try out.print("!{d}", .{status});
+        try out.writeAll(reset);
+    }
+    try out.writeAll(" > ");
+    try out.writeByte(0);
+}
+
+/// Neither filenames nor a custom prompt may inject terminal escapes.
+fn writePlain(out: *std.Io.Writer, text: []const u8) !void {
+    for (text) |ch| try out.writeByte(if (ch < 32 or ch == 127) '?' else ch);
+}
+
+test "prompt colors are optional and names cannot inject escapes" {
+    var buf: [256]u8 = undefined;
+    var out = std.Io.Writer.fixed(&buf);
+    try writePrompt(&out, "IZhyll", "~", "/a\x1b[31m\x01", 2, false);
+    try std.testing.expectEqualStrings("IZhyll [~/a?[31m?] !2 > \x00", out.buffered());
+    out = std.Io.Writer.fixed(&buf);
+    try writePrompt(&out, "I\x1b", "~", "/a", 0, true);
+    try std.testing.expectEqualStrings("I? [\x01\x1b[36m\x02~/a\x01\x1b[0m\x02] > \x00", out.buffered());
 }
 
 fn interactive(state: *engine.State, history_fd: ?i32) u8 {
