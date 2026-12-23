@@ -3,7 +3,7 @@
 
 const std = @import("std");
 
-pub const Kind = enum(u8) { claude, codex, agy, terminal, plus, sidebar, panel, search, folder, lock, spinner };
+pub const Kind = enum(u8) { claude, codex, agy, terminal, plus, sidebar, panel, search, folder, lock, pencil, close, spinner };
 
 pub const spinner_phases = 12;
 const box: f32 = 20;
@@ -42,6 +42,11 @@ fn icon(kind: Kind) Icon {
             .{ .line = .{ 6.5, 6.5, 7.6, 4 } },    .{ .line = .{ 7.6, 4, 10, 3 } },    .{ .line = .{ 10, 3, 12.4, 4 } },
             .{ .line = .{ 12.4, 4, 13.5, 6.5 } },
         } },
+        .pencil => .{ .stroke = 1.8, .shapes = &.{
+            .{ .line = .{ 3.5, 16.5, 4.5, 12.5 } }, .{ .line = .{ 4.5, 12.5, 13, 4 } },     .{ .line = .{ 13, 4, 16, 7 } },
+            .{ .line = .{ 16, 7, 7.5, 15.5 } },     .{ .line = .{ 7.5, 15.5, 3.5, 16.5 } },
+        } },
+        .close => .{ .stroke = 1.8, .shapes = &.{ .{ .line = .{ 5, 5, 15, 15 } }, .{ .line = .{ 15, 5, 5, 15 } } } },
         .spinner => .{ .stroke = 4, .shapes = &.{.{ .arc = .{ 10, 10, 7.5, 0.7 } }} },
     };
 }

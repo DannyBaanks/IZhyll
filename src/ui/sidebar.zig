@@ -37,6 +37,9 @@ pub const Detail = struct {
     git_branch: []const u8,
     memory_mib: u64,
     mode: []const u8,
+    read_only: bool,
+    /// Whether the permission is a button.
+    can_switch: bool,
     denied_count: u64,
     trash_count: u32,
     has_alert: bool,
@@ -52,6 +55,9 @@ pub const Target = union(enum) {
     undo_trash,
     open_palette,
     toggle_hud,
+    toggle_write,
+    clear_alerts,
+    pane: u32,
     menu_folder,
     launch: Provider,
     /// Part of a panel that does nothing, but does not let the click through either.
@@ -93,7 +99,7 @@ pub const Measure = struct {
     context: *anyopaque,
     call: *const fn (*anyopaque, Font, []const u8) i32,
 
-    fn width(self: Measure, font: Font, text: []const u8) i32 {
+    pub fn width(self: Measure, font: Font, text: []const u8) i32 {
         return self.call(self.context, font, text);
     }
 };
@@ -114,11 +120,11 @@ pub const Scene = struct {
 
     pub const Zone = struct { rect: types.RectPx, target: Target };
 
-    fn fill(self: *Scene, rect: types.RectPx, color: types.Rgba, radius: i32) !void {
+    pub fn fill(self: *Scene, rect: types.RectPx, color: types.Rgba, radius: i32) !void {
         if (rect.w > 0 and rect.h > 0) try self.batch.pushRounded(self.batch_allocator, rect, color, radius, 0);
     }
 
-    fn label(self: *Scene, x: i32, y: i32, max_w: i32, font: Font, color: types.Rgba, bytes: []const u8) !void {
+    pub fn label(self: *Scene, x: i32, y: i32, max_w: i32, font: Font, color: types.Rgba, bytes: []const u8) !void {
         if (max_w <= 0 or bytes.len == 0) return;
         try self.marks.append(self.arena, .{ .x = x, .y = y, .color = color, .what = .{ .text = .{
             .font = font,
@@ -127,7 +133,7 @@ pub const Scene = struct {
         } } });
     }
 
-    fn sprite(self: *Scene, rect: types.RectPx, size: i32, kind: icons.Kind, color: types.Rgba) !void {
+    pub fn sprite(self: *Scene, rect: types.RectPx, size: i32, kind: icons.Kind, color: types.Rgba) !void {
         try self.marks.append(self.arena, .{
             .x = rect.x + @divTrunc(rect.w - size, 2),
             .y = rect.y + @divTrunc(rect.h - size, 2),
@@ -142,12 +148,12 @@ pub const Scene = struct {
     }
 
     /// Makes `rect` clickable and lights it up under the pointer.
-    fn button(self: *Scene, rect: types.RectPx, target: Target, radius: i32) !void {
+    pub fn button(self: *Scene, rect: types.RectPx, target: Target, radius: i32) !void {
         if (self.hovered(rect)) try self.fill(rect, self.theme.fg.withAlpha(20), radius);
         try self.zones.append(self.arena, .{ .rect = rect, .target = target });
     }
 
-    fn muted(self: *const Scene) types.Rgba {
+    pub fn muted(self: *const Scene) types.Rgba {
         return self.theme.fg.withAlpha(175);
     }
 };
@@ -350,9 +356,8 @@ fn emitRow(scene: *Scene, row: types.RectPx, session: Session, compact: bool) !v
     const radius = m.px(12);
     if (session.has_alert) {
         try scene.fill(row, theme.alert_red.withAlpha(40), radius);
-    } else if (session.active) {
-        try scene.fill(row, theme.fg.withAlpha(34), radius);
     }
+    if (session.active) try scene.fill(row, theme.fg.withAlpha(34), radius);
     const asleep = session.turn == .asleep;
     if (!asleep) {
         try scene.button(row, .{ .session = session.id }, radius);
@@ -367,10 +372,7 @@ fn emitRow(scene: *Scene, row: types.RectPx, session: Session, compact: bool) !v
         .w = tile_size,
         .h = tile_size,
     };
-    const look = providerTile(session.provider, theme);
-    try scene.fill(tile, if (asleep) look.back.withAlpha(90) else look.back, m.px(10));
-    try scene.sprite(tile, m.px(20), providerIcon(session.provider), look.ink);
-    try emitBadge(scene, tile, session);
+    try emitTile(scene, tile, session.provider, session.turn, session.has_alert);
     if (compact) return;
 
     // Each line ends where its own marks begin.
@@ -408,17 +410,21 @@ fn emitLock(scene: *Scene, right: i32, top: i32) !void {
     try scene.sprite(.{ .x = right - size, .y = top, .w = size, .h = scene.metrics.small_h }, size, .lock, scene.muted());
 }
 
-/// Dot or spinner on the corner of the icon, with a ring that separates it.
-fn emitBadge(scene: *Scene, tile: types.RectPx, session: Session) !void {
+/// Icon of who runs in a session, with a dot or spinner on its corner for whose turn
+/// it is. A ring separates the two.
+pub fn emitTile(scene: *Scene, tile: types.RectPx, provider: Provider, turn: Turn, has_alert: bool) !void {
     const m = scene.metrics;
+    const look = providerTile(provider, scene.theme);
+    try scene.fill(tile, if (turn == .asleep) look.back.withAlpha(90) else look.back, m.px(10));
+    try scene.sprite(tile, m.px(20), providerIcon(provider), look.ink);
     const outer = m.px(15);
     const box = types.RectPx{ .x = tile.x + tile.w - outer + m.px(5), .y = tile.y - m.px(5), .w = outer, .h = outer };
     const inner = m.px(9);
     const dot = types.RectPx{ .x = box.x + @divTrunc(outer - inner, 2), .y = box.y + @divTrunc(outer - inner, 2), .w = inner, .h = inner };
-    if (session.has_alert or session.turn == .waiting) {
+    if (has_alert or turn == .waiting) {
         try scene.fill(box, scene.theme.sidebar_bg, outer);
-        try scene.fill(dot, if (session.has_alert) scene.theme.alert_red else scene.theme.warn_amber, inner);
-    } else if (session.turn == .working) {
+        try scene.fill(dot, if (has_alert) scene.theme.alert_red else scene.theme.warn_amber, inner);
+    } else if (turn == .working) {
         try scene.fill(box, scene.theme.sidebar_bg, outer);
         try scene.sprite(box, m.px(12), .spinner, turnColor(.working, scene.theme));
     }
@@ -450,14 +456,18 @@ pub fn emitDetail(scene: *Scene, area: types.RectPx, detail: Detail) !void {
     }
     right -= m.px(6);
 
-    right = try emitPill(scene, area, right, left + min_text, detail.mode, theme.fg.withAlpha(26), theme.fg.withAlpha(220), null);
+    const mode_ink = if (detail.read_only) theme.fg.withAlpha(220) else theme.ok_green;
+    right = try emitPill(scene, area, right, left + min_text, detail.mode, mode_ink.withAlpha(if (detail.read_only) 26 else 40), mode_ink, .{
+        .icon = if (detail.read_only) .lock else .pencil,
+        .target = if (detail.can_switch) .toggle_write else null,
+    });
     if (detail.trash_count > 0) {
         const undo = try std.fmt.allocPrint(scene.arena, "{s} ({d})", .{ scene.text.undo, detail.trash_count });
-        right = try emitPill(scene, area, right, left + min_text, undo, theme.warn_amber.withAlpha(50), theme.warn_amber, .undo_trash);
+        right = try emitPill(scene, area, right, left + min_text, undo, theme.warn_amber.withAlpha(50), theme.warn_amber, .{ .target = .undo_trash });
     }
     if (detail.denied_count > 0) {
-        const denied = try std.fmt.allocPrint(scene.arena, "{d} {s}", .{ detail.denied_count, scene.text.denied });
-        right = try emitPill(scene, area, right, left + min_text, denied, theme.alert_red.withAlpha(50), theme.alert_red, null);
+        const denied = try std.fmt.allocPrint(scene.arena, "{d} {s}", .{ detail.denied_count, scene.text.denied.of(detail.denied_count) });
+        right = try emitPill(scene, area, right, left + min_text, denied, theme.alert_red.withAlpha(50), theme.alert_red, .{});
     }
     const memory = try std.fmt.allocPrint(scene.arena, "{d} MB", .{detail.memory_mib});
     const memory_w = scene.measure.width(.small, memory);
@@ -485,17 +495,21 @@ pub fn emitDetail(scene: *Scene, area: types.RectPx, detail: Detail) !void {
     try scene.label(chip.x + m.px(34), small_y, chip.w - chip_extra, .small, scene.muted(), try fitPath(scene, .small, path, chip.w - chip_extra));
 }
 
+const PillExtra = struct { icon: ?icons.Kind = null, target: ?Target = null };
+
 /// Pill ending at `right`; returns where the next one may end.
-fn emitPill(scene: *Scene, area: types.RectPx, right: i32, min_x: i32, text: []const u8, back: types.Rgba, ink: types.Rgba, target: ?Target) !i32 {
+pub fn emitPill(scene: *Scene, area: types.RectPx, right: i32, min_x: i32, text: []const u8, back: types.Rgba, ink: types.Rgba, extra: PillExtra) !i32 {
     const m = scene.metrics;
     const text_w = scene.measure.width(.small, text);
-    const w = text_w + m.px(24);
+    const icon_w = if (extra.icon != null) m.px(13 + 6) else 0;
+    const w = text_w + icon_w + m.px(24);
     if (right - w < min_x) return right;
     const h = m.small_h + m.px(10);
     const rect = types.RectPx{ .x = right - w, .y = area.y + @divTrunc(area.h - h, 2), .w = w, .h = h };
     try scene.fill(rect, back, h);
-    if (target) |action| try scene.button(rect, action, h);
-    try scene.label(rect.x + m.px(12), rect.y + m.px(5), text_w, .small, ink, text);
+    if (extra.target) |action| try scene.button(rect, action, h);
+    if (extra.icon) |kind| try scene.sprite(.{ .x = rect.x + m.px(12), .y = rect.y, .w = m.px(13), .h = h }, m.px(13), kind, ink);
+    try scene.label(rect.x + m.px(12) + icon_w, rect.y + m.px(5), text_w, .small, ink, text);
     return rect.x - m.px(10);
 }
 
@@ -573,14 +587,14 @@ pub fn emitMenu(scene: *Scene, menu: Menu) !void {
 pub fn subtitle(arena: std.mem.Allocator, provider: Provider, place: []const u8, pane_count: usize, text: *const strings.Strings) ![]const u8 {
     const base = if (provider == .terminal) place else try std.fmt.allocPrint(arena, "{s} · {s}", .{ brand(provider, text), place });
     if (pane_count < 2) return base;
-    return std.fmt.allocPrint(arena, "{s} · {d} {s}", .{ base, pane_count, text.panes });
+    return std.fmt.allocPrint(arena, "{s} · {d} {s}", .{ base, pane_count, text.panes.of(pane_count) });
 }
 
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
-const TestFrame = struct {
+pub const TestFrame = struct {
     arena: std.heap.ArenaAllocator,
     batch: gl_renderer.RenderBatch,
     theme: types.ThemeColors = .{},
@@ -590,7 +604,7 @@ const TestFrame = struct {
         return @intCast(bytes.len * 8);
     }
 
-    fn start(self: *TestFrame) void {
+    pub fn start(self: *TestFrame) void {
         self.* = .{ .arena = .init(std.testing.allocator), .batch = .init() };
         self.scene = .{
             .arena = self.arena.allocator(),
@@ -603,12 +617,12 @@ const TestFrame = struct {
         };
     }
 
-    fn deinit(self: *TestFrame) void {
+    pub fn deinit(self: *TestFrame) void {
         self.batch.deinit(std.testing.allocator);
         self.arena.deinit();
     }
 
-    fn textY(self: *const TestFrame, bytes: []const u8) ?i32 {
+    pub fn textY(self: *const TestFrame, bytes: []const u8) ?i32 {
         for (self.scene.marks.items) |mark| switch (mark.what) {
             .text => |t| if (std.mem.eql(u8, t.bytes, bytes)) return mark.y,
             .icon => {},
@@ -718,6 +732,8 @@ test "the detail bar keeps its parts apart at any width" {
         .git_branch = "main",
         .memory_mib = 532,
         .mode = "Solo lectura",
+        .read_only = true,
+        .can_switch = true,
         .denied_count = 2,
         .trash_count = 1,
         .has_alert = false,
@@ -748,6 +764,8 @@ test "the folder button is there even in the home folder" {
         .git_branch = "",
         .memory_mib = 1,
         .mode = "Solo lectura",
+        .read_only = true,
+        .can_switch = true,
         .denied_count = 0,
         .trash_count = 0,
         .has_alert = false,

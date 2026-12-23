@@ -4,7 +4,8 @@
 
 const std = @import("std");
 const types = @import("types.zig");
-const gl_renderer = @import("gl_renderer.zig");
+const sidebar = @import("sidebar.zig");
+const Scene = sidebar.Scene;
 const linux = std.os.linux;
 
 pub const DecisionKind = enum {
@@ -30,8 +31,10 @@ pub const HudReceipt = struct {
 pub const PaneCard = struct {
     pane_id: u32,
     title: []const u8,
-    mode_tag: []const u8,
-    activity_tag: []const u8,
+    provider: sidebar.Provider,
+    turn: sidebar.Turn,
+    mode: []const u8,
+    read_only: bool,
     rss_mib: u64,
     ok_count: u64,
     denied_count: u64,
@@ -40,32 +43,6 @@ pub const PaneCard = struct {
     has_alert: bool,
 };
 
-pub const HudText = struct {
-    x: i32,
-    y: i32,
-    max_w: i32,
-    text: []u8,
-    color: types.Rgba,
-    bold: bool = false,
-
-    pub fn freeTexts(allocator: std.mem.Allocator, list: *std.ArrayList(HudText)) void {
-        for (list.items) |item| {
-            allocator.free(item.text);
-        }
-        list.deinit(allocator);
-        list.* = .empty;
-    }
-};
-
-pub const HudHitTarget = union(enum) {
-    none,
-    close_btn,
-    undo_trash_btn,
-    clear_alert_btn,
-    pane_card: u32,
-};
-
-const empty_rect: types.RectPx = .{ .x = 0, .y = 0, .w = 0, .h = 0 };
 const max_argv_preview_len: usize = 64;
 
 const RawReceipt = struct {
@@ -77,7 +54,7 @@ const RawReceipt = struct {
     hash: []const u8 = "",
 };
 
-/// Bounded live receipt feed and computed action button geometry for the drawer.
+/// Bounded live receipt feed of the focused pane.
 pub const HudState = struct {
     pub const max_receipts: usize = 64;
 
@@ -86,9 +63,6 @@ pub const HudState = struct {
     total_seen: u64 = 0,
     total_denied: u64 = 0,
     scroll_offset: usize = 0,
-    close_btn: types.RectPx = empty_rect,
-    undo_btn: types.RectPx = empty_rect,
-    clear_btn: types.RectPx = empty_rect,
 
     pub fn init() HudState {
         return .{};
@@ -112,9 +86,6 @@ pub const HudState = struct {
         self.total_seen = 0;
         self.total_denied = 0;
         self.scroll_offset = 0;
-        self.close_btn = empty_rect;
-        self.undo_btn = empty_rect;
-        self.clear_btn = empty_rect;
     }
 
     /// Incrementally reads complete, newline-terminated JSONL entries compatible
@@ -193,12 +164,12 @@ pub const HudState = struct {
         return total;
     }
 
-    pub fn totalDenied(cards: []const PaneCard) u64 {
-        var total: u64 = 0;
-        for (cards) |card| {
-            total +|= card.denied_count;
-        }
-        return total;
+    /// All panes write to the same log and each counts all of it, so adding them up
+    /// would repeat every denial.
+    pub fn deniedInLog(cards: []const PaneCard) u64 {
+        var most: u64 = 0;
+        for (cards) |card| most = @max(most, card.denied_count);
+        return most;
     }
 
     pub fn scroll(self: *HudState, delta: i32) void {
@@ -213,561 +184,154 @@ pub const HudState = struct {
     }
 };
 
-const DrawerLayout = struct {
-    char_w: i32,
-    line_h: i32,
-    pad: i32,
-    inner_x: i32,
-    inner_w: i32,
-    btn_h: i32,
-    header_y: i32,
-    summary_y: i32,
-    header_divider_y: i32,
-    alert_banner: types.RectPx,
-    panes_label_y: i32,
-    cards_start_y: i32,
-    close_btn: types.RectPx,
-    clear_btn: types.RectPx,
-};
+/// Draws the panel: what each pane may do and uses, then the receipts of the focused one.
+pub fn emitPanel(scene: *Scene, area: types.RectPx, cards: []const PaneCard, state: *const HudState, receipts_on: bool) !void {
+    if (area.w <= 0 or area.h <= 0) return;
+    const theme = scene.theme;
+    const text = scene.text;
+    const m = scene.metrics;
+    const pad = m.px(8);
+    const bottom = area.y + area.h;
+    try scene.fill(area, theme.sidebar_bg, 0);
+    try scene.fill(.{ .x = area.x, .y = area.y, .w = 1, .h = area.h }, theme.fg.withAlpha(16), 0);
+    try scene.zones.append(scene.arena, .{ .rect = area, .target = .surface });
 
-fn hasAnyAlert(cards: []const PaneCard, state: *const HudState) bool {
-    if (state.total_denied > 0) return true;
-    for (cards) |card| {
-        if (card.has_alert or card.denied_count > 0) return true;
+    const head_h = m.detailHeight();
+    if (head_h > area.h) return;
+    const left = area.x + pad + m.px(10);
+    var right = area.x + area.w - pad;
+    const size = m.px(36);
+    const close = types.RectPx{ .x = right - size, .y = area.y + @divTrunc(head_h - size, 2), .w = size, .h = size };
+    if (close.x < left) return;
+    try scene.button(close, .toggle_hud, m.px(10));
+    try scene.sprite(close, m.px(18), .close, theme.fg);
+    right = close.x - m.px(6);
+    const title = "Agent HUD";
+    const title_w = scene.measure.width(.strong, title);
+    try scene.label(left, area.y + @divTrunc(head_h - m.body_h, 2), right - left, .strong, theme.fg, title);
+    const summary = try std.fmt.allocPrint(scene.arena, "{d} {s} · {d} MB", .{ cards.len, text.panes.of(cards.len), HudState.totalRssMib(cards) });
+    const summary_w = scene.measure.width(.small, summary);
+    if (right - summary_w > left + title_w + m.px(12)) {
+        try scene.label(right - summary_w, area.y + @divTrunc(head_h - m.small_h, 2), summary_w, .small, scene.muted(), summary);
     }
+
+    var y = area.y + head_h + m.px(2);
+    const inner = types.RectPx{ .x = area.x + pad, .y = y, .w = area.w - 2 * pad, .h = 0 };
+    if (hasUnseenAlert(cards)) {
+        const banner = types.RectPx{ .x = inner.x, .y = y, .w = inner.w, .h = m.px(44) };
+        if (banner.y + banner.h > bottom) return;
+        try scene.fill(banner, theme.alert_red.withAlpha(40), m.px(12));
+        const denied = HudState.deniedInLog(cards);
+        const message = try std.fmt.allocPrint(scene.arena, "{d} {s}", .{ denied, text.denied.of(denied) });
+        const end = try sidebar.emitPill(scene, banner, banner.x + banner.w - m.px(8), left, text.dismiss, theme.fg.withAlpha(30), theme.fg, .{ .target = .clear_alerts });
+        try scene.label(left, y + @divTrunc(banner.h - m.body_h, 2), end - left, .strong, theme.alert_red, message);
+        y += banner.h + m.px(8);
+    }
+
+    for (cards) |card| {
+        const h = try emitCard(scene, .{ .x = inner.x, .y = y, .w = inner.w, .h = bottom - y }, card);
+        if (h == 0) break;
+        y += h + m.px(2);
+    }
+
+    // The heading of the receipts, like those of the session list.
+    y += m.px(14);
+    const list_end = area.x + area.w - pad - m.px(12);
+    if (y + m.small_h > bottom) return;
+    var number_w: i32 = 0;
+    if (state.total_seen > 0) {
+        const number = try std.fmt.allocPrint(scene.arena, "{d}", .{state.total_seen});
+        number_w = scene.measure.width(.small, number);
+        try scene.label(list_end - number_w, y, number_w, .small, scene.muted(), number);
+    }
+    try scene.label(left, y, list_end - number_w - m.px(8) - left, .small, scene.muted(), text.receipts);
+    y += m.small_h + m.px(8);
+
+    if (state.receipts.items.len == 0) {
+        if (y + m.small_h > bottom) return;
+        return scene.label(left, y, list_end - left, .small, theme.fg.withAlpha(130), if (receipts_on) text.no_receipts else text.receipts_off);
+    }
+    // Newest first.
+    const row_h = m.body_h + m.small_h + m.px(12);
+    var index = state.receipts.items.len - @min(state.scroll_offset, state.receipts.items.len - 1);
+    while (index > 0 and y + row_h <= bottom) : (index -= 1) {
+        try emitReceipt(scene, left, y, list_end, &state.receipts.items[index - 1]);
+        y += row_h;
+    }
+}
+
+/// Denials nobody has dismissed yet.
+fn hasUnseenAlert(cards: []const PaneCard) bool {
+    for (cards) |card| if (card.has_alert) return true;
     return false;
 }
 
-fn rectValid(rect: types.RectPx) bool {
-    return rect.w > 0 and rect.h > 0;
-}
-
-fn countDigitsU32(value: u32) i32 {
-    var v = value;
-    var digits: i32 = 1;
-    while (v >= 10) : (digits += 1) {
-        v /= 10;
+/// Height used, or 0 when the card does not fit in `space`.
+fn emitCard(scene: *Scene, space: types.RectPx, card: PaneCard) !i32 {
+    const theme = scene.theme;
+    const m = scene.metrics;
+    const counted = card.ok_count + card.denied_count > 0;
+    const undo = card.focused and card.trash_count > 0;
+    const lines_h = m.body_h + m.small_h * @as(i32, if (counted) 2 else 1);
+    const pill_h = m.small_h + m.px(18);
+    const h = lines_h + m.px(18) + @as(i32, if (undo) pill_h else 0);
+    if (h > space.h) return 0;
+    const row = types.RectPx{ .x = space.x, .y = space.y, .w = space.w, .h = h };
+    const radius = m.px(12);
+    if (card.has_alert) {
+        try scene.fill(row, theme.alert_red.withAlpha(40), radius);
     }
-    return digits;
-}
+    if (card.focused) try scene.fill(row, theme.fg.withAlpha(34), radius);
+    try scene.button(row, .{ .pane = card.pane_id }, radius);
 
-fn computeCardHeight(card: PaneCard, line_h: i32, btn_h: i32) i32 {
-    if (card.focused and card.trash_count > 0) {
-        return line_h * 2 + btn_h + 16;
-    }
-    return line_h * 2 + 12;
-}
-
-fn computeUndoRect(card_rect: types.RectPx, trash_count: u32, char_w: i32, line_h: i32, btn_h: i32) types.RectPx {
-    // "[Undo " (6) + digits + "]" (1) = 7 + digits
-    const label_chars = 7 + countDigitsU32(trash_count);
-    const max_w = @max(0, card_rect.w - 12);
-    const w = @min(max_w, label_chars * char_w + 10);
-    return .{
-        .x = card_rect.x + 6,
-        .y = card_rect.y + line_h * 2 + 10,
-        .w = w,
-        .h = btn_h,
-    };
-}
-
-fn computeLayout(drawer_rect: types.RectPx, show_alert: bool, metrics: types.CellMetrics) DrawerLayout {
-    const char_w: i32 = @max(1, @as(i32, metrics.width_px));
-    const line_h: i32 = @max(1, @as(i32, metrics.height_px));
-    const pad: i32 = @max(4, @divTrunc(char_w, 2));
-    const inner_x = drawer_rect.x + pad;
-    const inner_w = @max(0, drawer_rect.w - pad * 2);
-    const btn_h = line_h + 4;
-
-    var y = drawer_rect.y + pad;
-    const header_y = y;
-    const close_w = @min(inner_w, char_w * 3 + 8);
-    const close_btn: types.RectPx = .{
-        .x = drawer_rect.x + drawer_rect.w - pad - close_w,
-        .y = header_y,
-        .w = close_w,
-        .h = btn_h,
-    };
-
-    y += btn_h + 2;
-    const summary_y = y;
-    y += line_h + pad;
-    const header_divider_y = y;
-    y += 1 + pad;
-
-    var alert_banner = empty_rect;
-    var clear_btn = empty_rect;
-    if (show_alert and inner_w > 0) {
-        const banner_h = btn_h + 8;
-        alert_banner = .{
-            .x = inner_x,
-            .y = y,
-            .w = inner_w,
-            .h = banner_h,
-        };
-        const clear_w = @min(@max(0, inner_w - 8), char_w * 7 + 8);
-        clear_btn = .{
-            .x = alert_banner.x + alert_banner.w - 4 - clear_w,
-            .y = alert_banner.y + 4,
-            .w = clear_w,
-            .h = btn_h,
-        };
-        y += banner_h + pad;
-    }
-
-    const panes_label_y = y;
-    y += line_h + 4;
-
-    return .{
-        .char_w = char_w,
-        .line_h = line_h,
-        .pad = pad,
-        .inner_x = inner_x,
-        .inner_w = inner_w,
-        .btn_h = btn_h,
-        .header_y = header_y,
-        .summary_y = summary_y,
-        .header_divider_y = header_divider_y,
-        .alert_banner = alert_banner,
-        .panes_label_y = panes_label_y,
-        .cards_start_y = y,
-        .close_btn = close_btn,
-        .clear_btn = clear_btn,
-    };
-}
-
-fn pushText(
-    allocator: std.mem.Allocator,
-    texts: *std.ArrayList(HudText),
-    x: i32,
-    y: i32,
-    max_w: i32,
-    text: []u8,
-    color: types.Rgba,
-    bold: bool,
-) !void {
-    if (max_w <= 0) {
-        allocator.free(text);
-        return;
-    }
-    errdefer allocator.free(text);
-    try texts.append(allocator, .{
-        .x = x,
-        .y = y,
-        .max_w = max_w,
-        .text = text,
-        .color = color,
-        .bold = bold,
-    });
-}
-
-fn modeBadgeColor(mode_tag: []const u8, theme: *const types.ThemeColors) types.Rgba {
-    if (std.mem.eql(u8, mode_tag, "RO")) return theme.ansi[4];
-    if (std.mem.eql(u8, mode_tag, "SAFE")) return theme.warn_amber;
-    if (std.mem.eql(u8, mode_tag, "DEV")) return theme.ansi[5];
-    return theme.divider_focused;
-}
-
-/// Emits solid quads and text overlays for the Agent HUD side drawer and updates
-/// the clickable action button rects stored in `state`.
-pub fn emitDrawer(
-    allocator: std.mem.Allocator,
-    batch: *gl_renderer.RenderBatch,
-    texts: *std.ArrayList(HudText),
-    drawer_rect: types.RectPx,
-    cards: []const PaneCard,
-    state: *HudState,
-    theme: *const types.ThemeColors,
-    metrics: types.CellMetrics,
-) !void {
-    state.close_btn = empty_rect;
-    state.undo_btn = empty_rect;
-    state.clear_btn = empty_rect;
-
-    if (drawer_rect.w <= 0 or drawer_rect.h <= 0) return;
-
-    const show_alert = hasAnyAlert(cards, state);
-    const layout = computeLayout(drawer_rect, show_alert, metrics);
-    const drawer_bottom = drawer_rect.y + drawer_rect.h;
-    const muted_fg = theme.ansi[7];
-
-    // Background and 1px left border.
-    try batch.pushSolid(allocator, drawer_rect, theme.sidebar_bg);
-    try batch.pushSolid(allocator, .{
-        .x = drawer_rect.x,
-        .y = drawer_rect.y,
-        .w = 1,
-        .h = drawer_rect.h,
-    }, theme.divider);
-
-    // Header title + [X] close button.
-    state.close_btn = layout.close_btn;
-    const title_max_w = @max(0, layout.close_btn.x - layout.inner_x - layout.pad);
-    try pushText(
-        allocator,
-        texts,
-        layout.inner_x,
-        layout.header_y + 2,
-        title_max_w,
-        try allocator.dupe(u8, "AGENT HUD"),
-        theme.fg,
-        true,
-    );
-
-    if (rectValid(layout.close_btn)) {
-        try batch.pushSolid(allocator, layout.close_btn, theme.fg.withAlpha(24));
-        try batch.pushSplitBorder(allocator, layout.close_btn, 1, theme.divider);
-        try pushText(
-            allocator,
-            texts,
-            layout.close_btn.x + 4,
-            layout.close_btn.y + 2,
-            @max(0, layout.close_btn.w - 8),
-            try allocator.dupe(u8, "[X]"),
-            theme.fg,
-            true,
-        );
-    }
-
-    // Aggregate pane count & RSS summary.
-    const rss_total = HudState.totalRssMib(cards);
-    const plural = if (cards.len == 1) "" else "s";
-    const summary_text = try std.fmt.allocPrint(allocator, "{d} pane{s} · {d}M", .{
-        cards.len,
-        plural,
-        rss_total,
-    });
-    try pushText(
-        allocator,
-        texts,
-        layout.inner_x,
-        layout.summary_y,
-        layout.inner_w,
-        summary_text,
-        muted_fg,
-        false,
-    );
-
-    if (layout.header_divider_y < drawer_bottom) {
-        try batch.pushSolid(allocator, .{
-            .x = drawer_rect.x,
-            .y = layout.header_divider_y,
-            .w = drawer_rect.w,
-            .h = 1,
-        }, theme.divider);
-    }
-
-    // Prominent red alert banner when any pane has an alert or policy denials exist.
-    if (show_alert and rectValid(layout.alert_banner) and layout.alert_banner.y < drawer_bottom) {
-        state.clear_btn = layout.clear_btn;
-        try batch.pushSolid(allocator, layout.alert_banner, theme.alert_red.withAlpha(48));
-        try batch.pushSplitBorder(allocator, layout.alert_banner, 1, theme.alert_red);
-        try batch.pushSolid(allocator, .{
-            .x = layout.alert_banner.x,
-            .y = layout.alert_banner.y,
-            .w = @min(3, layout.alert_banner.w),
-            .h = layout.alert_banner.h,
-        }, theme.alert_red);
-
-        const card_denied = HudState.totalDenied(cards);
-        const denied_total = if (card_denied > 0) card_denied else state.total_denied;
-        const alert_msg = if (denied_total > 0)
-            try std.fmt.allocPrint(allocator, "ALERT: {d} denied", .{denied_total})
-        else
-            try allocator.dupe(u8, "ALERT: policy deny");
-        const alert_text_w = @max(0, layout.clear_btn.x - (layout.alert_banner.x + 8) - 4);
-        try pushText(
-            allocator,
-            texts,
-            layout.alert_banner.x + 8,
-            layout.alert_banner.y + 6,
-            alert_text_w,
-            alert_msg,
-            theme.alert_red,
-            true,
-        );
-
-        if (rectValid(layout.clear_btn)) {
-            try batch.pushSolid(allocator, layout.clear_btn, theme.alert_red);
-            try pushText(
-                allocator,
-                texts,
-                layout.clear_btn.x + 4,
-                layout.clear_btn.y + 2,
-                @max(0, layout.clear_btn.w - 8),
-                try allocator.dupe(u8, "[Clear]"),
-                theme.ansi[15],
-                true,
-            );
-        }
-    }
-
-    // Per-pane cards.
-    if (layout.panes_label_y < drawer_bottom) {
-        try pushText(
-            allocator,
-            texts,
-            layout.inner_x,
-            layout.panes_label_y,
-            layout.inner_w,
-            try allocator.dupe(u8, "PANES"),
-            muted_fg,
-            true,
-        );
-    }
-
-    var y = layout.cards_start_y;
-    const card_gap: i32 = @max(4, @divTrunc(layout.pad, 2));
-    for (cards) |card| {
-        if (y >= drawer_bottom) break;
-        const card_h = computeCardHeight(card, layout.line_h, layout.btn_h);
-        const card_rect: types.RectPx = .{
-            .x = layout.inner_x,
-            .y = y,
-            .w = layout.inner_w,
-            .h = card_h,
-        };
-        const card_bg = theme.fg.withAlpha(if (card.focused) 26 else 10);
-        const border_color = if (card.has_alert)
-            theme.alert_red
-        else if (card.focused)
-            theme.divider_focused
-        else
-            theme.divider;
-
-        if (rectValid(card_rect)) {
-            try batch.pushSolid(allocator, card_rect, card_bg);
-            try batch.pushSplitBorder(allocator, card_rect, 1, border_color);
-
-            // Shield badge (RO / SAFE / DEV).
-            const badge_color = modeBadgeColor(card.mode_tag, theme);
-            const badge_w = @min(@max(0, card_rect.w - 12), @as(i32, @intCast(card.mode_tag.len)) * layout.char_w + 8);
-            const badge_rect: types.RectPx = .{
-                .x = card_rect.x + 6,
-                .y = card_rect.y + 4,
-                .w = badge_w,
-                .h = layout.line_h + 2,
-            };
-            if (rectValid(badge_rect)) {
-                try batch.pushSolid(allocator, badge_rect, badge_color.withAlpha(56));
-                try pushText(
-                    allocator,
-                    texts,
-                    badge_rect.x + 4,
-                    badge_rect.y + 1,
-                    @max(0, badge_rect.w - 8),
-                    try allocator.dupe(u8, card.mode_tag),
-                    badge_color,
-                    true,
-                );
-            }
-
-            // Pane title.
-            const title_x = badge_rect.x + badge_rect.w + 6;
-            const title_w = @max(0, card_rect.x + card_rect.w - 6 - title_x);
-            try pushText(
-                allocator,
-                texts,
-                title_x,
-                card_rect.y + 5,
-                title_w,
-                try allocator.dupe(u8, card.title),
-                theme.fg,
-                card.focused,
-            );
-
-            // Telemetry line.
-            const stats_text = try std.fmt.allocPrint(allocator, "{s} · {d}M · ok:{d} · deny:{d}", .{
-                card.activity_tag,
-                card.rss_mib,
-                card.ok_count,
-                card.denied_count,
-            });
-            const stats_color = if (card.has_alert or card.denied_count > 0) theme.alert_red else muted_fg;
-            try pushText(
-                allocator,
-                texts,
-                card_rect.x + 6,
-                card_rect.y + layout.line_h + 8,
-                @max(0, card_rect.w - 12),
-                stats_text,
-                stats_color,
-                false,
-            );
-
-            // Highlighted [Undo N] button when focused pane has recoverable trash items.
-            if (card.focused and card.trash_count > 0) {
-                const undo_rect = computeUndoRect(card_rect, card.trash_count, layout.char_w, layout.line_h, layout.btn_h);
-                if (rectValid(undo_rect)) {
-                    state.undo_btn = undo_rect;
-                    try batch.pushSolid(allocator, undo_rect, theme.warn_amber.withAlpha(64));
-                    try batch.pushSplitBorder(allocator, undo_rect, 1, theme.warn_amber);
-                    const undo_label = try std.fmt.allocPrint(allocator, "[Undo {d}]", .{card.trash_count});
-                    try pushText(
-                        allocator,
-                        texts,
-                        undo_rect.x + 4,
-                        undo_rect.y + 2,
-                        @max(0, undo_rect.w - 8),
-                        undo_label,
-                        theme.warn_amber,
-                        true,
-                    );
-                }
-            }
-        }
-
-        y += card_h + card_gap;
-    }
-
-    // Section divider & header for live SHA-256 receipt feed.
-    if (y + layout.line_h >= drawer_bottom) return;
-    y += @max(2, @divTrunc(card_gap, 2));
-    try batch.pushSolid(allocator, .{
-        .x = drawer_rect.x,
-        .y = y,
-        .w = drawer_rect.w,
-        .h = 1,
-    }, theme.divider);
-    y += 1 + layout.pad;
-
-    if (y < drawer_bottom) {
-        try pushText(
-            allocator,
-            texts,
-            layout.inner_x,
-            y,
-            layout.inner_w,
-            try std.fmt.allocPrint(allocator, "RECEIPTS ({d})", .{state.total_seen}),
-            muted_fg,
-            true,
-        );
-        y += layout.line_h + 4;
-    }
-
-    if (state.receipts.items.len == 0) {
-        if (y < drawer_bottom) {
-            try pushText(
-                allocator,
-                texts,
-                layout.inner_x,
-                y,
-                layout.inner_w,
-                try allocator.dupe(u8, "No receipts yet"),
-                muted_fg,
-                false,
-            );
-        }
-        return;
-    }
-
-    // Reverse-chronological (newest first) receipt entries.
-    const start_skip = @min(state.scroll_offset, state.receipts.items.len - 1);
-    const entry_h = layout.line_h * 2 + 6;
-    var rev_idx: usize = state.receipts.items.len - start_skip;
-    while (rev_idx > 0) : (rev_idx -= 1) {
-        if (y + layout.line_h > drawer_bottom) break;
-        const receipt = &state.receipts.items[rev_idx - 1];
-        const is_deny = receipt.decision == .deny;
-        const tag = if (is_deny) "[DENY]" else "[OK]";
-        const tag_color = if (is_deny) theme.alert_red else theme.ok_green;
-        const tag_w = @min(layout.inner_w, @as(i32, @intCast(tag.len)) * layout.char_w + 4);
-
-        try pushText(
-            allocator,
-            texts,
-            layout.inner_x,
-            y + 1,
-            tag_w,
-            try allocator.dupe(u8, tag),
-            tag_color,
-            true,
-        );
-
-        const meta_x = layout.inner_x + tag_w + 4;
-        const meta_w = @max(0, layout.inner_x + layout.inner_w - meta_x);
-        const meta_text = try std.fmt.allocPrint(allocator, "#{d} {s}", .{
-            receipt.seq,
-            receipt.hash_short,
+    const tile = types.RectPx{ .x = row.x + m.px(10), .y = row.y + m.px(9), .w = m.px(36), .h = m.px(36) };
+    try sidebar.emitTile(scene, tile, card.provider, card.turn, card.has_alert);
+    const x = tile.x + tile.w + m.px(12);
+    const right = row.x + row.w - m.px(12);
+    var y = row.y + m.px(9);
+    try scene.label(x, y, right - x, .strong, if (card.has_alert) theme.alert_red else theme.fg, card.title);
+    y += m.body_h;
+    const memory = try std.fmt.allocPrint(scene.arena, "{d} MB", .{card.rss_mib});
+    const memory_w = scene.measure.width(.small, memory);
+    try scene.label(right - memory_w, y, memory_w, .small, scene.muted(), memory);
+    const mark = m.px(13);
+    const ink = if (card.read_only) scene.muted() else theme.ok_green;
+    try scene.sprite(.{ .x = x, .y = y, .w = mark, .h = m.small_h }, mark, if (card.read_only) .lock else .pencil, ink);
+    try scene.label(x + mark + m.px(6), y, right - memory_w - m.px(8) - x - mark - m.px(6), .small, ink, card.mode);
+    y += m.small_h;
+    if (counted) {
+        const text = scene.text;
+        const counts = try std.fmt.allocPrint(scene.arena, "{d} {s} · {d} {s}", .{
+            card.ok_count, text.allowed.of(card.ok_count), card.denied_count, text.denied.of(card.denied_count),
         });
-        try pushText(
-            allocator,
-            texts,
-            meta_x,
-            y + 1,
-            meta_w,
-            meta_text,
-            muted_fg,
-            false,
-        );
-
-        const detail_text = if (is_deny and receipt.reason.len > 0 and receipt.argv_preview.len > 0)
-            try std.fmt.allocPrint(allocator, "{s} ({s})", .{ receipt.argv_preview, receipt.reason })
-        else if (is_deny and receipt.reason.len > 0)
-            try allocator.dupe(u8, receipt.reason)
-        else
-            try allocator.dupe(u8, receipt.argv_preview);
-        const detail_color = if (is_deny) theme.alert_red else theme.fg;
-        try pushText(
-            allocator,
-            texts,
-            layout.inner_x,
-            y + layout.line_h + 2,
-            layout.inner_w,
-            detail_text,
-            detail_color,
-            false,
-        );
-
-        const sep_y = y + entry_h - 1;
-        if (sep_y < drawer_bottom) {
-            try batch.pushSolid(allocator, .{
-                .x = layout.inner_x,
-                .y = sep_y,
-                .w = layout.inner_w,
-                .h = 1,
-            }, theme.divider.withAlpha(120));
-        }
-
-        y += entry_h + 2;
+        try scene.label(x, y, right - x, .small, if (card.denied_count > 0) theme.alert_red else scene.muted(), counts);
+        y += m.small_h;
     }
+    if (undo) {
+        const label = try std.fmt.allocPrint(scene.arena, "{s} ({d})", .{ scene.text.undo, card.trash_count });
+        const line = types.RectPx{ .x = row.x, .y = y + m.px(4), .w = row.w, .h = pill_h };
+        _ = try sidebar.emitPill(scene, line, right, row.x, label, theme.warn_amber.withAlpha(50), theme.warn_amber, .{ .target = .undo_trash });
+    }
+    return h;
 }
 
-/// Returns which interactive element inside the drawer contains `(x_px, y_px)`.
-pub fn hitTest(
-    state: *const HudState,
-    drawer_rect: types.RectPx,
-    cards: []const PaneCard,
-    metrics: types.CellMetrics,
-    x_px: i32,
-    y_px: i32,
-) HudHitTarget {
-    if (!rectValid(drawer_rect) or !drawer_rect.contains(x_px, y_px)) return .none;
-    if (rectValid(state.close_btn) and state.close_btn.contains(x_px, y_px)) return .close_btn;
-    if (rectValid(state.clear_btn) and state.clear_btn.contains(x_px, y_px)) return .clear_alert_btn;
-    if (rectValid(state.undo_btn) and state.undo_btn.contains(x_px, y_px)) return .undo_trash_btn;
-
-    const show_alert = hasAnyAlert(cards, state);
-    const layout = computeLayout(drawer_rect, show_alert, metrics);
-    const drawer_bottom = drawer_rect.y + drawer_rect.h;
-    const card_gap: i32 = @max(4, @divTrunc(layout.pad, 2));
-
-    var y = layout.cards_start_y;
-    for (cards) |card| {
-        if (y >= drawer_bottom) break;
-        const card_h = computeCardHeight(card, layout.line_h, layout.btn_h);
-        const card_rect: types.RectPx = .{
-            .x = layout.inner_x,
-            .y = y,
-            .w = layout.inner_w,
-            .h = card_h,
-        };
-        if (rectValid(card_rect) and card_rect.contains(x_px, y_px)) {
-            return .{ .pane_card = card.pane_id };
-        }
-        y += card_h + card_gap;
-    }
-    return .none;
+/// The command, and under it why it was blocked and the start of its hash.
+fn emitReceipt(scene: *Scene, left: i32, y: i32, right: i32, receipt: *const HudReceipt) !void {
+    const theme = scene.theme;
+    const m = scene.metrics;
+    const denied = receipt.decision == .deny;
+    const dot = m.px(8);
+    try scene.fill(.{ .x = left, .y = y + @divTrunc(m.body_h - dot, 2), .w = dot, .h = dot }, if (denied) theme.alert_red else theme.ok_green, dot);
+    const x = left + dot + m.px(10);
+    const number = try std.fmt.allocPrint(scene.arena, "#{d}", .{receipt.seq});
+    const number_w = scene.measure.width(.small, number);
+    try scene.label(right - number_w, y + @divTrunc(m.body_h - m.small_h, 2), number_w, .small, scene.muted(), number);
+    try scene.label(x, y, right - number_w - m.px(8) - x, .body, if (denied) theme.alert_red else theme.fg, receipt.argv_preview);
+    const under = if (denied and receipt.reason.len > 0)
+        try std.fmt.allocPrint(scene.arena, "{s} · {s}", .{ receipt.reason, receipt.hash_short })
+    else
+        &receipt.hash_short;
+    try scene.label(x, y + m.body_h, right - x, .small, scene.muted(), under);
 }
 
 fn makeArgvPreview(allocator: std.mem.Allocator, argv: []const []const u8) ![]u8 {
@@ -835,17 +399,6 @@ fn readFromPath(allocator: std.mem.Allocator, path: []const u8, offset: *u64) !?
 // Unit tests
 // ---------------------------------------------------------------------------
 
-fn testMetrics() types.CellMetrics {
-    return .{
-        .width_px = 8,
-        .height_px = 16,
-        .ascender_px = 12,
-        .descender_px = -4,
-        .underline_pos_px = 1,
-        .underline_thickness_px = 1,
-    };
-}
-
 fn tempReceiptPath(suffix: []const u8) ![]u8 {
     var marker: u8 = 0;
     return std.fmt.allocPrint(std.testing.allocator, ".agent-hud-test-{d}-{x}-{s}.jsonl", .{
@@ -881,13 +434,6 @@ fn removeTestFile(path: []const u8) void {
     const z_path = std.testing.allocator.dupeZ(u8, path) catch return;
     defer std.testing.allocator.free(z_path);
     _ = linux.unlink(z_path.ptr);
-}
-
-fn findText(texts: []const HudText, needle: []const u8) ?usize {
-    for (texts, 0..) |item, idx| {
-        if (std.mem.indexOf(u8, item.text, needle) != null) return idx;
-    }
-    return null;
 }
 
 fn formatRealReceiptLine(
@@ -1041,19 +587,19 @@ test "bounded ring eviction caps receipts at 64 keeping newest seq 16..79" {
     try std.testing.expectEqual(@as(u64, 0), state.total_denied);
 }
 
-test "totalRssMib and totalDenied aggregate across multiple PaneCards" {
+test "memory adds up across panes and denials of the shared log count once" {
     const cards = [_]PaneCard{
-        .{ .pane_id = 1, .title = "codex", .mode_tag = "SAFE", .activity_tag = "working", .rss_mib = 42, .ok_count = 10, .denied_count = 1, .trash_count = 2, .focused = true, .has_alert = true },
-        .{ .pane_id = 2, .title = "shell", .mode_tag = "RO", .activity_tag = "idle", .rss_mib = 100, .ok_count = 3, .denied_count = 0, .trash_count = 0, .focused = false, .has_alert = false },
-        .{ .pane_id = 3, .title = "build", .mode_tag = "DEV", .activity_tag = "waiting", .rss_mib = 256, .ok_count = 7, .denied_count = 4, .trash_count = 0, .focused = false, .has_alert = false },
+        .{ .pane_id = 1, .title = "codex", .provider = .codex, .turn = .working, .mode = "", .read_only = false, .rss_mib = 42, .ok_count = 10, .denied_count = 1, .trash_count = 2, .focused = true, .has_alert = true },
+        .{ .pane_id = 2, .title = "shell", .provider = .codex, .turn = .idle, .mode = "", .read_only = false, .rss_mib = 100, .ok_count = 3, .denied_count = 0, .trash_count = 0, .focused = false, .has_alert = false },
+        .{ .pane_id = 3, .title = "build", .provider = .codex, .turn = .idle, .mode = "", .read_only = false, .rss_mib = 256, .ok_count = 7, .denied_count = 4, .trash_count = 0, .focused = false, .has_alert = false },
     };
     try std.testing.expectEqual(@as(u64, 398), HudState.totalRssMib(&cards));
-    try std.testing.expectEqual(@as(u64, 5), HudState.totalDenied(&cards));
+    try std.testing.expectEqual(@as(u64, 4), HudState.deniedInLog(&cards));
     try std.testing.expectEqual(@as(u64, 0), HudState.totalRssMib(&.{}));
-    try std.testing.expectEqual(@as(u64, 0), HudState.totalDenied(&.{}));
+    try std.testing.expectEqual(@as(u64, 0), HudState.deniedInLog(&.{}));
 }
 
-test "emitDrawer renders chrome, alert banner, cards, undo button, newest-first receipts and hitTest matches" {
+test "the panel shows panes, warning, undo and receipts, and its controls can be hit" {
     const path = try tempReceiptPath("render");
     defer std.testing.allocator.free(path);
     defer removeTestFile(path);
@@ -1086,72 +632,70 @@ test "emitDrawer renders chrome, alert banner, cards, undo button, newest-first 
     defer state.deinit(std.testing.allocator);
     _ = try state.tailReceipts(std.testing.allocator, path);
 
-    const cards = [_]PaneCard{
-        .{ .pane_id = 10, .title = "codex", .mode_tag = "SAFE", .activity_tag = "working", .rss_mib = 80, .ok_count = 5, .denied_count = 1, .trash_count = 3, .focused = true, .has_alert = true },
-        .{ .pane_id = 20, .title = "tests", .mode_tag = "DEV", .activity_tag = "idle", .rss_mib = 62, .ok_count = 9, .denied_count = 0, .trash_count = 0, .focused = false, .has_alert = false },
+    var cards = [_]PaneCard{
+        .{ .pane_id = 10, .title = "codex", .provider = .codex, .turn = .working, .mode = "Edita, no borra", .read_only = false, .rss_mib = 80, .ok_count = 5, .denied_count = 1, .trash_count = 3, .focused = true, .has_alert = true },
+        .{ .pane_id = 20, .title = "tests", .provider = .terminal, .turn = .idle, .mode = "Solo lectura", .read_only = true, .rss_mib = 62, .ok_count = 0, .denied_count = 0, .trash_count = 0, .focused = false, .has_alert = false },
     };
+    const area: types.RectPx = .{ .x = 600, .y = 0, .w = 320, .h = 700 };
+    {
+        var frame: sidebar.TestFrame = undefined;
+        frame.start();
+        defer frame.deinit();
+        try emitPanel(&frame.scene, area, &cards, &state, true);
 
-    const theme = types.ThemeColors{};
-    const metrics = testMetrics();
-    var batch = gl_renderer.RenderBatch.init();
-    defer batch.deinit(std.testing.allocator);
-    var texts: std.ArrayList(HudText) = .empty;
-    defer HudText.freeTexts(std.testing.allocator, &texts);
+        for ([_][]const u8{ "2 paneles · 142 MB", "1 bloqueo", "5 permitidos · 1 bloqueo", "Solo lectura", "Deshacer (3)", "Entendido" }) |bytes| {
+            if (frame.textY(bytes) == null) {
+                std.debug.print("missing: {s}\n", .{bytes});
+                return error.MissingText;
+            }
+        }
+        // Newest first.
+        try std.testing.expect(frame.textY("#11").? < frame.textY("#10").?);
+        try std.testing.expect(frame.textY("aaaa1111bbbb") != null);
 
-    // Zero-size drawer is a no-op.
-    try emitDrawer(std.testing.allocator, &batch, &texts, .{ .x = 0, .y = 0, .w = 0, .h = 400 }, &cards, &state, &theme, metrics);
-    try std.testing.expectEqual(@as(usize, 0), batch.solids.items.len);
-    try std.testing.expectEqual(@as(usize, 0), texts.items.len);
+        // Every zone is inside the panel, and each control wins over the card it is on.
+        const zones = frame.scene.zones.items;
+        var seen: usize = 0;
+        for (zones) |zone| {
+            const r = zone.rect;
+            try std.testing.expect(r.x >= area.x and r.x + r.w <= area.x + area.w and r.y + r.h <= area.h);
+            const at = sidebar.hit(zones, r.x + 1, r.y + @divTrunc(r.h, 2)).?;
+            switch (zone.target) {
+                .toggle_hud, .undo_trash, .clear_alerts, .pane => {
+                    try std.testing.expectEqual(zone.target, zones[at].target);
+                    seen += 1;
+                },
+                else => {},
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 5), seen);
+        try std.testing.expectEqual(@as(?usize, null), sidebar.hit(zones, 100, 100));
+    }
+    // Once dismissed the warning goes away; the counts stay.
+    cards[0].has_alert = false;
+    var calm: sidebar.TestFrame = undefined;
+    calm.start();
+    defer calm.deinit();
+    try emitPanel(&calm.scene, area, &cards, &state, true);
+    try std.testing.expect(calm.textY("Entendido") == null and calm.textY("5 permitidos · 1 bloqueo") != null);
 
-    // Full drawer render.
-    const drawer_rect: types.RectPx = .{ .x = 600, .y = 0, .w = 320, .h = 700 };
-    try emitDrawer(std.testing.allocator, &batch, &texts, drawer_rect, &cards, &state, &theme, metrics);
+    // Nothing is drawn past the edges of a small one.
+    for ([_][2]i32{ .{ 0, 400 }, .{ 20, 400 }, .{ 320, 30 }, .{ 200, 130 }, .{ 320, 260 } }) |size| {
+        var small: sidebar.TestFrame = undefined;
+        small.start();
+        defer small.deinit();
+        try emitPanel(&small.scene, .{ .x = 0, .y = 0, .w = size[0], .h = size[1] }, &cards, &state, true);
+        for (small.scene.marks.items) |mark| try std.testing.expect(mark.x >= 0 and mark.x <= size[0] and mark.y < size[1]);
+    }
+}
 
-    try std.testing.expect(batch.solids.items.len > 0);
-    try std.testing.expect(findText(texts.items, "AGENT HUD") != null);
-    try std.testing.expect(findText(texts.items, "2 panes · 142M") != null);
-    try std.testing.expect(findText(texts.items, "[X]") != null);
-    try std.testing.expect(findText(texts.items, "ALERT: 1 denied") != null);
-    try std.testing.expect(findText(texts.items, "[Clear]") != null);
-    try std.testing.expect(findText(texts.items, "SAFE") != null);
-    try std.testing.expect(findText(texts.items, "DEV") != null);
-    try std.testing.expect(findText(texts.items, "[Undo 3]") != null);
-
-    // Verify newest-first ordering in the receipt feed.
-    const idx_deny = findText(texts.items, "[DENY]") orelse return error.MissingDenyTag;
-    const idx_ok = findText(texts.items, "[OK]") orelse return error.MissingOkTag;
-    try std.testing.expect(idx_deny < idx_ok);
-    try std.testing.expectEqual(theme.alert_red, texts.items[idx_deny].color);
-    try std.testing.expectEqual(theme.ok_green, texts.items[idx_ok].color);
-    try std.testing.expect(findText(texts.items, "ffff9999eeee") != null);
-    try std.testing.expect(findText(texts.items, "aaaa1111bbbb") != null);
-
-    // Hit-test action buttons and pane cards.
-    try std.testing.expectEqual(
-        HudHitTarget.close_btn,
-        hitTest(&state, drawer_rect, &cards, metrics, state.close_btn.x + 2, state.close_btn.y + 2),
-    );
-    try std.testing.expectEqual(
-        HudHitTarget.clear_alert_btn,
-        hitTest(&state, drawer_rect, &cards, metrics, state.clear_btn.x + 2, state.clear_btn.y + 2),
-    );
-    try std.testing.expectEqual(
-        HudHitTarget.undo_trash_btn,
-        hitTest(&state, drawer_rect, &cards, metrics, state.undo_btn.x + 2, state.undo_btn.y + 2),
-    );
-    try std.testing.expectEqual(
-        HudHitTarget{ .pane_card = 10 },
-        hitTest(&state, drawer_rect, &cards, metrics, state.undo_btn.x + 2, state.undo_btn.y - 10),
-    );
-    try std.testing.expectEqual(
-        HudHitTarget{ .pane_card = 20 },
-        hitTest(&state, drawer_rect, &cards, metrics, drawer_rect.x + 20, state.undo_btn.y + state.undo_btn.h + 24),
-    );
-    // Outside drawer returns .none.
-    try std.testing.expectEqual(
-        HudHitTarget.none,
-        hitTest(&state, drawer_rect, &cards, metrics, 100, 100),
-    );
+test "the panel says when receipts are off" {
+    const state = HudState.init();
+    var frame: sidebar.TestFrame = undefined;
+    frame.start();
+    defer frame.deinit();
+    try emitPanel(&frame.scene, .{ .x = 0, .y = 0, .w = 320, .h = 700 }, &.{}, &state, false);
+    try std.testing.expect(frame.textY("Apagados. Actívalos con --receipts") != null);
 }
 
 test "scroll clamps cleanly and makeArgvPreview preserves UTF-8 within 64 bytes" {

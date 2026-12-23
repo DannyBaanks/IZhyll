@@ -259,6 +259,17 @@ pub const Mux = struct {
         workspace.active_pane_id = pane_id;
     }
 
+    /// Focuses a pane wherever it is, bringing its workspace to the front.
+    pub fn showPane(self: *Mux, pane_id: u32) Error!void {
+        for (self.workspaces.items) |*workspace| {
+            if (paneIndex(workspace, pane_id) == null) continue;
+            if (workspace.id != self.active_workspace_id) try self.switchWorkspace(workspace.id);
+            workspace.active_pane_id = pane_id;
+            return;
+        }
+        return error.PaneNotFound;
+    }
+
     pub fn focusDirection(self: *Mux, viewport: Rect, gap: u16, dir: Direction) !bool {
         const allocator = self.allocator;
         const layouts = try self.computeLayout(viewport, gap, allocator);
@@ -314,6 +325,13 @@ pub const Mux = struct {
             if (paneIndex(workspace, pane_id)) |index| return &workspace.panes.items[index];
         }
         return null;
+    }
+
+    pub fn setPaneSecurity(self: *Mux, pane_id: u32, security: contracts.PaneSecurityProfile) !void {
+        const pane = self.paneMeta(pane_id) orelse return error.PaneNotFound;
+        const owned = try duplicateSecurity(self.allocator, security);
+        deinitSecurity(self.allocator, pane.security);
+        pane.security = owned;
     }
 
     pub fn setPaneTitle(self: *Mux, pane_id: u32, title: []const u8) !void {
@@ -660,4 +678,15 @@ test "workspace cycling and summaries" {
         defer one.deinit();
         break :blk one.closeWorkspace(1);
     });
+}
+
+test "showPane reaches a pane of another workspace" {
+    var mux = try Mux.init(std.testing.allocator, "Main", .{});
+    defer mux.deinit();
+    const other = try mux.createWorkspace("Other", .{});
+    try mux.showPane(1);
+    try std.testing.expectEqual(@as(u32, 1), mux.activePaneId());
+    try mux.showPane(other.pane_id);
+    try std.testing.expectEqual(other.workspace_id, mux.activeWorkspaceId());
+    try std.testing.expectError(error.PaneNotFound, mux.showPane(99));
 }

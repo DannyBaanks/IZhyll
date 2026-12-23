@@ -125,6 +125,18 @@ pub const PaneTelemetry = struct {
         };
     }
 
+    /// Another shell took over the pane. The receipts already read stay counted.
+    pub fn restarted(self: *PaneTelemetry, pid: i32) void {
+        self.pid = pid;
+        self.activity = .idle;
+        self.turn = .idle;
+        self.exit_code = null;
+        self.processes = .{};
+        self.last_sample_ms = null;
+        self.last_memory_ms = null;
+        self.trash_count = 0;
+    }
+
     /// Returns whether what the UI shows about the processes changed.
     pub fn sampleProcesses(self: *PaneTelemetry, now_ms: i64) bool {
         if (self.last_sample_ms) |last| if (now_ms -| last < sample_every_ms) return false;
@@ -148,8 +160,7 @@ pub const PaneTelemetry = struct {
 pub fn hasChildInOwnGroup(pid: i32) bool {
     var path_buf: [64]u8 = undefined;
     var list_buf: [4096]u8 = undefined;
-    const children = readProc(std.fmt.bufPrintZ(&path_buf, "/proc/{d}/task/{d}/children", .{ pid, pid }) catch return false, &list_buf);
-    var it = std.mem.tokenizeScalar(u8, children, ' ');
+    var it = std.mem.tokenizeScalar(u8, childList(pid, &list_buf), ' ');
     while (it.next()) |child| {
         var stat_buf: [512]u8 = undefined;
         const stat = readProc(std.fmt.bufPrintZ(&path_buf, "/proc/{s}/stat", .{child}) catch continue, &stat_buf);
@@ -162,6 +173,17 @@ pub fn hasChildInOwnGroup(pid: i32) bool {
         if (pgrp == pid) return true;
     }
     return false;
+}
+
+/// Whether anything runs under `pid`, background jobs included.
+pub fn hasChildren(pid: i32) bool {
+    var list_buf: [4096]u8 = undefined;
+    return std.mem.trim(u8, childList(pid, &list_buf), " ").len > 0;
+}
+
+fn childList(pid: i32, buf: []u8) []const u8 {
+    var path_buf: [64]u8 = undefined;
+    return readProc(std.fmt.bufPrintZ(&path_buf, "/proc/{d}/task/{d}/children", .{ pid, pid }) catch return "", buf);
 }
 
 fn readProc(path: [:0]const u8, buf: []u8) []const u8 {

@@ -2,6 +2,15 @@
 
 const std = @import("std");
 
+pub const Count = struct {
+    one: []const u8,
+    many: []const u8,
+
+    pub fn of(self: Count, n: u64) []const u8 {
+        return if (n == 1) self.one else self.many;
+    }
+};
+
 pub const Strings = struct {
     waiting: []const u8 = "Waiting for you",
     working: []const u8 = "Working",
@@ -10,14 +19,22 @@ pub const Strings = struct {
     terminal: []const u8 = "Terminal",
     new_session: []const u8 = "New session",
     ended: []const u8 = "Ended",
-    panes: []const u8 = "panes",
+    panes: Count = .{ .one = "pane", .many = "panes" },
     home: []const u8 = "Home",
     now: []const u8 = "now",
     read_only: []const u8 = "Read only",
     no_delete: []const u8 = "Can edit, not delete",
     can_edit: []const u8 = "Can edit",
     undo: []const u8 = "Undo",
-    denied: []const u8 = "blocked",
+    denied: Count = .{ .one = "blocked", .many = "blocked" },
+    allowed: Count = .{ .one = "allowed", .many = "allowed" },
+    receipts: []const u8 = "Receipts",
+    no_receipts: []const u8 = "Every command will show up here",
+    receipts_off: []const u8 = "Off. Turn on with --receipts FILE",
+    dismiss: []const u8 = "Dismiss",
+    busy_terminal: []const u8 = "Something is running in that terminal. End it to change its permission.",
+    fixed_agent: []const u8 = "An agent keeps the permission it was opened with.",
+    protect_home: []const u8 = "Choose a project folder, not your whole home folder.",
     new_session_in: []const u8 = "New session in",
     change: []const u8 = "Change",
     pick_folder: [:0]const u8 = "Which folder?",
@@ -34,14 +51,22 @@ const spanish = Strings{
     .terminal = "Terminal",
     .new_session = "Sesión nueva",
     .ended = "Terminó",
-    .panes = "paneles",
+    .panes = .{ .one = "panel", .many = "paneles" },
     .home = "Inicio",
     .now = "ahora",
     .read_only = "Solo lectura",
     .no_delete = "Edita, no borra",
     .can_edit = "Puede editar",
     .undo = "Deshacer",
-    .denied = "bloqueos",
+    .denied = .{ .one = "bloqueo", .many = "bloqueos" },
+    .allowed = .{ .one = "permitido", .many = "permitidos" },
+    .receipts = "Recibos",
+    .no_receipts = "Aquí saldrá cada comando",
+    .receipts_off = "Apagados. Actívalos con --receipts",
+    .dismiss = "Entendido",
+    .busy_terminal = "Hay algo en marcha en esa terminal. Termínalo para cambiar su permiso.",
+    .fixed_agent = "Un agente conserva el permiso con el que se abrió.",
+    .protect_home = "Elige la carpeta de un proyecto, no toda tu carpeta personal.",
     .new_session_in = "Nueva sesión en",
     .change = "Cambiar",
     .pick_folder = "¿A qué carpeta vamos?",

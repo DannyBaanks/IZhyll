@@ -182,6 +182,31 @@ pub const SessionManager = struct {
         return .{ .workspace_id = ids.workspace_id, .pane_id = ids.pane_id };
     }
 
+    /// Replaces the shell of a pane, since what a running one may touch cannot be widened.
+    /// The pane keeps its place, its screen and its history.
+    pub fn restartPane(self: *SessionManager, pane_id: u32, security: contracts.PaneSecurityProfile, spawn_opts: pty.SpawnOptions) !void {
+        const pane = self.paneById(pane_id) orelse return error.PaneNotFound;
+        var fresh = try pty.PtySession.spawn(self.allocator, spawn_opts);
+        errdefer fresh.close();
+        try self.epoll.add(fresh.master_fd, pane_id);
+        errdefer self.epoll.remove(fresh.master_fd);
+        try self.mux.setPaneSecurity(pane_id, security);
+
+        self.epoll.remove(pane.pty_session.master_fd);
+        pane.pty_session.close();
+        pane.pty_session = fresh;
+        pane.eof = false;
+        pane.runs_command = false;
+        pane.telemetry.restarted(fresh.child_pid);
+        if (self.mux.paneMeta(pane_id)) |meta| {
+            meta.alive = true;
+            meta.exit_code = null;
+        }
+        pane.emu.grid.view_offset = 0;
+        // The new shell greets where the old prompt was.
+        pane.emu.feed("\x1b[0m\r\x1b[J");
+    }
+
     pub fn paneById(self: *SessionManager, pane_id: u32) ?*PaneRuntime {
         for (self.panes.items) |*pane| {
             if (pane.id == pane_id) return pane;
@@ -637,4 +662,32 @@ test "a pane counts the memory of every process and names its agent" {
     while (it.next()) |kid| children_only += proc_tree.sample(try std.fmt.parseInt(i32, kid, 10), true).memory_kib.?;
     try std.testing.expect(children_only > 0);
     try std.testing.expect(whole > children_only);
+}
+
+test "a restarted pane keeps its place and screen and gets a new shell" {
+    const allocator = std.testing.allocator;
+    var mgr = try SessionManager.init(allocator, "Main", .{}, .{ .argv = &.{ "/bin/sh", "-c", "printf 'before\\nold prompt'; exec cat" }, .cols = 40, .rows = 6 }, 100);
+    defer mgr.deinit();
+    var now_ms: i64 = 0;
+    while (now_ms < 200) : (now_ms += 1) {
+        _ = try mgr.pump(10, now_ms);
+        const seen = try mgr.panes.items[0].emu.dumpViewportUtf8(allocator);
+        defer allocator.free(seen);
+        if (std.mem.indexOf(u8, seen, "old prompt") != null) break;
+    }
+    const id = mgr.mux.activePaneId();
+    const old_pid = mgr.paneById(id).?.telemetry.pid;
+    try mgr.restartPane(id, .{ .mode = .workspace_dev, .workspace_root = "/tmp" }, .{ .argv = &.{ "/bin/sh", "-c", "echo after; exec cat" }, .cols = 40, .rows = 6 });
+    try std.testing.expect(mgr.paneById(id).?.telemetry.pid != old_pid);
+    try std.testing.expectEqualStrings("/tmp", mgr.mux.paneMeta(id).?.security.workspace_root);
+    while (now_ms < 400) : (now_ms += 1) {
+        _ = try mgr.pump(10, now_ms);
+        const seen = try mgr.panes.items[0].emu.dumpViewportUtf8(allocator);
+        defer allocator.free(seen);
+        if (std.mem.indexOf(u8, seen, "after") == null) continue;
+        try std.testing.expect(std.mem.indexOf(u8, seen, "before") != null);
+        try std.testing.expect(std.mem.indexOf(u8, seen, "old prompt") == null);
+        return;
+    }
+    return error.NewShellNeverSpoke;
 }

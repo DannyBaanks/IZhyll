@@ -81,6 +81,8 @@ const FolderUse = union(enum) {
     menu,
     /// Move this pane there, or offer a session there if it is busy.
     pane: u32,
+    /// Let this terminal write there.
+    protect: u32,
 };
 
 const spinner_step_ms = 90;
@@ -96,6 +98,8 @@ const RuntimeUi = struct {
     zones: []const ui_sidebar.Scene.Zone = &.{},
     frame_arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
     pointer: ?[2]i32 = null,
+    /// The shell is izhyll, so permissions are real and can be switched.
+    can_switch: bool = false,
     hovered_zone: ?usize = null,
     now_ms: i64 = 0,
     menu_open: bool = false,
@@ -446,6 +450,12 @@ fn uiProvider(provider: term_watcher.Provider) ui_sidebar.Provider {
     };
 }
 
+fn uiTurn(turn: term_watcher.Turn) ui_sidebar.Turn {
+    return switch (turn) {
+        inline else => |known| @field(ui_sidebar.Turn, @tagName(known)),
+    };
+}
+
 fn modeText(mode: term_contracts.SecurityMode, text: *const ui_strings.Strings) []const u8 {
     return switch (mode) {
         .readonly => text.read_only,
@@ -491,11 +501,7 @@ fn collectSessions(arena: std.mem.Allocator, mgr: *term_session.SessionManager, 
         try sessions.append(arena, .{
             .id = ws.id,
             .provider = provider,
-            .turn = switch (seen.turn) {
-                .idle => .idle,
-                .working => .working,
-                .waiting => .waiting,
-            },
+            .turn = uiTurn(seen.turn),
             .title = paneTitle(pane, meta.title, ui),
             .context_pct = if (ui.dashInfo(seen)) |info| info.contextPercent() else null,
             .subtitle = try ui_sidebar.subtitle(arena, provider, place, ws.pane_count, ui.text),
@@ -576,16 +582,18 @@ fn collectWorkspaceItems(allocator: std.mem.Allocator, mgr: *term_session.Sessio
     return items;
 }
 
-fn collectPaneCards(allocator: std.mem.Allocator, mgr: *term_session.SessionManager) ![]ui_hud.PaneCard {
+fn collectPaneCards(allocator: std.mem.Allocator, mgr: *term_session.SessionManager, ui: *const RuntimeUi) ![]ui_hud.PaneCard {
     const focused_id = mgr.mux.activePaneId();
     const cards = try allocator.alloc(ui_hud.PaneCard, mgr.panes.items.len);
     for (mgr.panes.items, 0..) |*pane, idx| {
         const meta = mgr.mux.paneMeta(pane.id);
         cards[idx] = .{
             .pane_id = pane.id,
-            .title = if (meta) |m| m.title else "Terminal",
-            .mode_tag = if (meta) |m| modeTag(m.security.mode) else "RO",
-            .activity_tag = activityTag(pane.telemetry.activity),
+            .title = paneTitle(pane, if (meta) |m| m.title else "", ui),
+            .provider = uiProvider(pane.telemetry.processes.provider),
+            .turn = uiTurn(pane.telemetry.turn),
+            .mode = modeText(if (meta) |m| m.security.mode else .readonly, ui.text),
+            .read_only = if (meta) |m| m.security.mode == .readonly else true,
             .rss_mib = pane.telemetry.rss_kib / 1024,
             .ok_count = pane.telemetry.total_receipts -| pane.telemetry.denied_count,
             .denied_count = pane.telemetry.denied_count,
@@ -890,6 +898,41 @@ fn moveTerminal(allocator: std.mem.Allocator, mgr: *term_session.SessionManager,
     return true;
 }
 
+/// Switches a terminal between read only and writing in its folder, `chosen` or the one
+/// it is in. A running shell can never gain permissions, so another one takes its
+/// place; that is why it must be waiting at its prompt with nothing behind.
+fn switchPermission(
+    allocator: std.mem.Allocator,
+    mgr: *term_session.SessionManager,
+    ui: *RuntimeUi,
+    shell_bin: []const u8,
+    pane_id: u32,
+    chosen: ?[]const u8,
+) void {
+    if (!ui.can_switch) return;
+    const pane = mgr.paneById(pane_id) orelse return;
+    const meta = mgr.mux.paneMeta(pane_id) orelse return;
+    const seen = &pane.telemetry;
+    if (seen.exit_code != null) return;
+    if (pane.runs_command) return sendDesktopNotificationDetached(allocator, "IZhyll Console", ui.text.fixed_agent);
+    if (seen.turn != .idle or term_watcher.hasChildren(seen.pid)) return sendDesktopNotificationDetached(allocator, "IZhyll Console", ui.text.busy_terminal);
+
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const folder = chosen orelse paneCwd(seen.pid, &buf) orelse return;
+    const kind: SessionKind = if (meta.security.mode == .readonly) .dev else .read_only;
+    if (kind == .dev and isAbove(folder, homeFolder())) {
+        // izhyll refuses to make all of $HOME writable.
+        if (chosen == null) return ui.askFolder(folder, .{ .protect = pane_id });
+        return sendDesktopNotificationDetached(allocator, "IZhyll Console", ui.text.protect_home);
+    }
+    if (!isFolder(allocator, folder)) return;
+    const sec = sessionSecurity(meta.security, kind, folder);
+    const argv = spawnCommandArgv(allocator, shell_bin, sec, null) catch return;
+    defer allocator.free(argv);
+    const grid = &pane.emu.grid;
+    mgr.restartPane(pane_id, sec, .{ .argv = argv, .cwd = folder, .cols = grid.cols, .rows = grid.rows }) catch {};
+}
+
 fn absolutePath(allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
     if (std.mem.startsWith(u8, path, "/")) return path;
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -981,6 +1024,7 @@ fn executePaletteAction(
         .spawn_claude_caged => openSession(allocator, mgr, ui, shell_bin, base_security, .claude, folder, init_cols, init_rows),
         .spawn_shell_ro => openSession(allocator, mgr, ui, shell_bin, base_security, .read_only, folder, init_cols, init_rows),
         .spawn_shell_dev => openSession(allocator, mgr, ui, shell_bin, base_security, .dev, folder, init_cols, init_rows),
+        .toggle_write => switchPermission(allocator, mgr, ui, shell_bin, mgr.mux.activePaneId(), null),
         .undo_safe_trash => {
             mgr.sendInput(mgr.mux.activePaneId(), "undo\n") catch {};
         },
@@ -1029,7 +1073,7 @@ fn buildFrameBatch(
     ui: *RuntimeUi,
     base_security: term_contracts.PaneSecurityProfile,
     palette_state: *const ui_palette.PaletteState,
-    hud_state: *ui_hud.HudState,
+    hud_state: *const ui_hud.HudState,
     win_w: i32,
     win_h: i32,
 ) !void {
@@ -1196,26 +1240,24 @@ fn buildFrameBatch(
                 .git_branch = status.git_branch,
                 .memory_mib = status.rss_mib,
                 .mode = modeText(meta.security.mode, ui.text),
+                .read_only = meta.security.mode == .readonly,
+                .can_switch = ui.can_switch,
                 .denied_count = status.denied_count,
                 .trash_count = status.trash_count,
                 .has_alert = status.has_alert,
                 .hud_open = status.hud_open,
             });
         };
-        try drawMarks(allocator, batch, atlas, scene.marks.items);
     }
 
     // 3. Agent Telemetry & SHA-256 Receipt HUD Drawer
     if (ui.hud_open and layout.hud_rect.w > 0 and layout.hud_rect.h > 0) {
-        const cards = try collectPaneCards(allocator, mgr);
-        defer allocator.free(cards);
-        var hud_texts: std.ArrayList(ui_hud.HudText) = .empty;
-        defer ui_hud.HudText.freeTexts(allocator, &hud_texts);
-        try ui_hud.emitDrawer(allocator, batch, &hud_texts, layout.hud_rect, cards, hud_state, &ui.theme, metrics);
-        for (hud_texts.items) |t| {
-            try drawTextRun(allocator, batch, atlas, metrics, t.x, t.y, t.max_w, t.text, t.color, t.bold);
-        }
+        const cards = try collectPaneCards(scene.arena, mgr, ui);
+        const receipts_path = if (fmeta) |meta| meta.security.receipts_path else null;
+        const receipts_on = if (receipts_path) |log| log.len > 0 else false;
+        try ui_hud.emitPanel(&scene, layout.hud_rect, cards, hud_state, receipts_on);
     }
+    try drawMarks(allocator, batch, atlas, scene.marks.items);
 
     if (ui.menu_open and !palette_state.open) {
         batch.beginOverlay();
@@ -1287,6 +1329,7 @@ pub fn main(init: std.process.Init) !void {
     defer cfg_watcher.deinit();
 
     var ui = RuntimeUi{};
+    ui.can_switch = std.mem.endsWith(u8, shell_bin, "izhyll");
     defer ui.dialog.deinit();
     defer ui.claude_dash.deinit();
     defer ui.agy_dash.deinit();
@@ -1376,7 +1419,7 @@ pub fn main(init: std.process.Init) !void {
         const bytes_read = try mgr.pump(if (needs_redraw) 1 else 16, now_ms);
         if (bytes_read > 0 or mgr.activity_changed) needs_redraw = true;
         mgr.activity_changed = false;
-        if (ui.hasSidebar()) for (mgr.panes.items) |*pane| {
+        if (ui.hasSidebar() or ui.hud_open) for (mgr.panes.items) |*pane| {
             // Turn the spinner and keep the waiting times current.
             const period: i64 = switch (pane.telemetry.turn) {
                 .idle => continue,
@@ -1411,6 +1454,7 @@ pub fn main(init: std.process.Init) !void {
                         syncPaneSizesForLayout(&mgr, &windowLayout(&ui, @intCast(win_w), @intCast(win_h), metrics), metrics) catch {};
                     },
                     .pane => |id| if (!moveTerminal(allocator, &mgr, id, folder)) ui.openMenu(folder),
+                    .protect => |id| switchPermission(allocator, &mgr, &ui, shell_bin, id, folder),
                 }
                 needs_redraw = true;
             },
@@ -1651,6 +1695,16 @@ pub fn main(init: std.process.Init) !void {
                                 .undo_trash => executePaletteAction(allocator, .undo_safe_trash, &mgr, &ui, &cfg_watcher, shell_bin, base_security, init_cols, init_rows, @intCast(win_w), @intCast(win_h), metrics),
                                 .open_palette => palette_state.toggle(allocator) catch {},
                                 .toggle_hud => executePaletteAction(allocator, .toggle_agent_hud, &mgr, &ui, &cfg_watcher, shell_bin, base_security, init_cols, init_rows, @intCast(win_w), @intCast(win_h), metrics),
+                                .toggle_write => executePaletteAction(allocator, .toggle_write, &mgr, &ui, &cfg_watcher, shell_bin, base_security, init_cols, init_rows, @intCast(win_w), @intCast(win_h), metrics),
+                                .clear_alerts => for (mgr.panes.items) |*p| {
+                                    p.telemetry.clearAlert(allocator);
+                                    if (mgr.mux.paneMeta(p.id)) |meta| meta.unread_alert = false;
+                                },
+                                .pane => |id| {
+                                    ui.selection = .{};
+                                    mgr.mux.showPane(id) catch {};
+                                    syncPaneSizesForLayout(&mgr, &cur_layout, metrics) catch {};
+                                },
                                 .menu_folder => {
                                     ui.menu_open = true;
                                     ui.askFolder(ui.menuFolder(), .menu);
@@ -1667,24 +1721,6 @@ pub fn main(init: std.process.Init) !void {
                         }
                         if (menu_was_open) {
                             ui.menu_open = false;
-                            needs_redraw = true;
-                            continue;
-                        }
-                        if (ui.hud_open and cur_layout.hud_rect.contains(m.x_px, m.y_px)) {
-                            const cards = collectPaneCards(allocator, &mgr) catch continue;
-                            defer allocator.free(cards);
-                            switch (ui_hud.hitTest(&hud_state, cur_layout.hud_rect, cards, metrics, m.x_px, m.y_px)) {
-                                .close_btn => executePaletteAction(allocator, .toggle_agent_hud, &mgr, &ui, &cfg_watcher, shell_bin, base_security, init_cols, init_rows, @intCast(win_w), @intCast(win_h), metrics),
-                                .undo_trash_btn => executePaletteAction(allocator, .undo_safe_trash, &mgr, &ui, &cfg_watcher, shell_bin, base_security, init_cols, init_rows, @intCast(win_w), @intCast(win_h), metrics),
-                                .clear_alert_btn => {
-                                    for (mgr.panes.items) |*p| {
-                                        p.telemetry.clearAlert(allocator);
-                                        if (mgr.mux.paneMeta(p.id)) |meta| meta.unread_alert = false;
-                                    }
-                                },
-                                .pane_card => |pid| mgr.mux.focusPane(pid) catch {},
-                                .none => {},
-                            }
                             needs_redraw = true;
                             continue;
                         }

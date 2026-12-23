@@ -33,6 +33,7 @@ pub const PaletteAction = enum {
     spawn_claude_caged,
     spawn_shell_ro,
     spawn_shell_dev,
+    toggle_write,
     undo_safe_trash,
     reload_config,
     copy_selection,
@@ -208,6 +209,13 @@ pub const builtin_commands: []const CommandEntry = &.{
         .category = "Safety",
         .shortcut = "",
         .keywords = "shell bash zsh terminal workspace dev rw cage sandbox",
+    },
+    .{
+        .action = .toggle_write,
+        .title = "Switch Read Only / Can Edit",
+        .category = "Agent",
+        .shortcut = "",
+        .keywords = "permission write protect readonly permiso escribir lectura",
     },
     .{
         .action = .undo_safe_trash,

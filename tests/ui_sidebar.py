@@ -19,6 +19,9 @@ MENU_CLAUDE = (350, 166)
 MENU_AGY = (350, 254)
 MENU_TERMINAL = (350, 298)
 FOLDER_CHIP = (385, 27)
+# The permission, with and without the Agent HUD (320 px) open.
+PERMISSION = (1140, 27)
+PERMISSION_HUD = (820, 27)
 # With one terminal open, the hibernated session of each dash.
 ASLEEP_CLAUDE = (150, 212)
 ASLEEP_AGY = (150, 268)
@@ -211,6 +214,53 @@ END
         self.assertFalse((self.home / "outside").exists(), "the session wrote outside its folder")
         time.sleep(2)
         self.shot("agy-waiting")
+
+    def run_line(self, text: str) -> None:
+        self.x("type", "--delay", 8, text)
+        self.x("key", "Return")
+        time.sleep(0.5)
+
+    def test_the_permission_button_switches_a_terminal_both_ways(self) -> None:
+        self.start(self.project, cwd=self.home)
+        self.run_line("echo no > first")
+        self.assertFalse((self.project / "first").exists())
+        self.x("type", "half written")
+        self.click(PERMISSION)
+        time.sleep(0.6)
+        # The history came along: the command that was denied works now.
+        self.x("key", "Up", "Return")
+        time.sleep(0.5)
+        self.assertEqual((self.project / "first").read_text(), "no\n")
+        self.run_line("echo yes > second")
+        self.run_line("echo no > ../outside")
+        self.shot("can-edit")
+        self.assertEqual((self.project / "second").read_text(), "yes\n")
+        self.assertFalse((self.home / "outside").exists(), "it wrote outside its folder")
+        self.click(PERMISSION)
+        time.sleep(0.6)
+        self.run_line("echo no > third")
+        self.shot("read-only-again")
+        self.assertFalse((self.project / "third").exists())
+
+    def test_the_permission_button_never_stops_what_is_running(self) -> None:
+        self.start("--workspace-dev", self.project, self.project, cwd=self.home)
+        self.run_line("sh -c 'sleep 4; echo done > finished'")
+        self.click(PERMISSION)
+        self.assertEqual(self.wait_text(self.project / "finished"), "done")
+        self.run_line("echo yes > after")
+        self.assertTrue((self.project / "after").exists())
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/zenity"), "zenity not installed")
+    def test_writing_from_home_asks_for_a_project(self) -> None:
+        self.start("--hud", cwd=self.home)
+        self.shot("hud")
+        self.click(PERMISSION_HUD)
+        self.pick(PROJECT_ROW)
+        self.x("search", "--onlyvisible", "--name", "IZhyll Console", "windowfocus")
+        time.sleep(0.4)
+        self.run_line("echo yes > written")
+        self.shot("hud-can-edit")
+        self.assertTrue((self.project / "written").exists())
 
     def test_folder_that_does_not_exist_is_an_error(self) -> None:
         bad = subprocess.run([str(CONSOLE_BIN), str(self.home / "missing")], env=self.env, cwd=self.home,
