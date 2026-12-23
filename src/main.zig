@@ -141,6 +141,7 @@ test {
     _ = @import("term/agent_watcher.zig");
     _ = @import("term/git_head.zig");
     _ = @import("term/session.zig");
+    _ = @import("term/proc_tree.zig");
     _ = @import("ui/types.zig");
     _ = @import("ui/gl_renderer.zig");
     _ = @import("ui/config.zig");

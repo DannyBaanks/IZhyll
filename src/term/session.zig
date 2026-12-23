@@ -9,6 +9,7 @@ const emulator = @import("emulator.zig");
 const pty = @import("pty.zig");
 const mux_mod = @import("mux.zig");
 const watcher = @import("agent_watcher.zig");
+const proc_tree = @import("proc_tree.zig");
 
 pub const Error = error{
     PaneNotFound,
@@ -272,8 +273,8 @@ pub const SessionManager = struct {
                         meta.alive = false;
                         meta.exit_code = st.code;
                     }
-                } else {
-                    pane.telemetry.rss_kib = watcher.readProcRssKib(pane.pty_session.child_pid);
+                } else if (pane.telemetry.sampleProcesses(now_ms)) {
+                    self.activity_changed = true;
                 }
             }
 
@@ -292,8 +293,9 @@ pub const SessionManager = struct {
                 }
             }
             const before = pane.telemetry.activity;
+            const turn_before = pane.telemetry.turn;
             pane.telemetry.tickActivity(now_ms, self.quiet_after_ms, pane.foreground());
-            if (pane.telemetry.activity != before) self.activity_changed = true;
+            if (pane.telemetry.activity != before or pane.telemetry.turn != turn_before) self.activity_changed = true;
         }
     }
 
@@ -608,4 +610,31 @@ test "activity follows what holds the terminal, not what gets printed" {
     try expectActivity(&mgr, &now_ms, .idle);
     try mgr.sendInput(1, "stty -icanon -echo; sleep 30\n");
     try expectActivity(&mgr, &now_ms, .waiting_input);
+}
+
+test "a pane counts the memory of every process and names its agent" {
+    const script = "(echo claude > /proc/$BASHPID/comm; sleep 30; :) & wait";
+    var mgr = try SessionManager.init(std.testing.allocator, "Mem", .{ .mode = .readonly }, .{
+        .argv = &.{ "/bin/bash", "-c", script },
+        .cols = 80,
+        .rows = 24,
+    }, 100);
+    defer mgr.deinit();
+    const telemetry = &mgr.panes.items[0].telemetry;
+    var now_ms: i64 = 1000;
+    for (0..200) |_| {
+        _ = try mgr.pump(20, now_ms);
+        now_ms += watcher.memory_every_ms;
+        if (telemetry.processes.provider == .claude) break;
+    }
+    try std.testing.expectEqual(proc_tree.Provider.claude, telemetry.processes.provider);
+    const whole = telemetry.rss_kib;
+    var children_only: u64 = 0;
+    var buf: [4096]u8 = undefined;
+    var path: [64]u8 = undefined;
+    const kids = proc_tree.readFile(try std.fmt.bufPrintZ(&path, "/proc/{d}/task/{d}/children", .{ telemetry.pid, telemetry.pid }), &buf);
+    var it = std.mem.tokenizeScalar(u8, kids, ' ');
+    while (it.next()) |kid| children_only += proc_tree.sample(try std.fmt.parseInt(i32, kid, 10), true).memory_kib.?;
+    try std.testing.expect(children_only > 0);
+    try std.testing.expect(whole > children_only);
 }

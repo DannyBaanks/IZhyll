@@ -1,5 +1,6 @@
 const std = @import("std");
 const contracts = @import("contracts.zig");
+const proc_tree = @import("proc_tree.zig");
 const linux = std.os.linux;
 
 pub const AgentActivity = enum {
@@ -20,6 +21,12 @@ pub const Foreground = enum {
     /// while it prints and waits for the user when it goes quiet.
     interactive,
 };
+
+pub const Turn = enum { idle, working, waiting };
+
+/// Reading the process tree is too slow for every pump, and its memory slower still.
+pub const sample_every_ms: i64 = 1000;
+pub const memory_every_ms: i64 = 5000;
 
 /// Output this soon after a key press is taken as its echo.
 const echo_window_ms: i64 = 150;
@@ -43,6 +50,14 @@ pub const PaneTelemetry = struct {
     pane_id: u32,
     pid: i32,
     activity: AgentActivity = .idle,
+    /// Whose turn it is. Unlike `activity`, a denial does not hide it.
+    turn: Turn = .idle,
+    /// When the current turn began.
+    turn_since_ms: i64 = 0,
+    /// The processes running in the pane, refreshed every `sample_every_ms`.
+    processes: proc_tree.Sample = .{},
+    last_sample_ms: ?i64 = null,
+    last_memory_ms: ?i64 = null,
     rss_kib: u64 = 0,
     total_receipts: u64 = 0,
     denied_count: u64 = 0,
@@ -71,6 +86,7 @@ pub const PaneTelemetry = struct {
     pub fn markExited(self: *PaneTelemetry, code: u8) void {
         self.exit_code = code;
         self.activity = .exited;
+        self.turn = .idle;
     }
 
     pub fn clearAlert(self: *PaneTelemetry, allocator: std.mem.Allocator) void {
@@ -86,15 +102,41 @@ pub const PaneTelemetry = struct {
 
     /// Exit and denial states remain visible until explicitly changed.
     pub fn tickActivity(self: *PaneTelemetry, now_ms: i64, quiet_after_ms: i64, foreground: Foreground) void {
-        if (self.activity == .exited or self.activity == .policy_denied) return;
-        self.activity = switch (foreground) {
+        if (self.activity == .exited) return;
+        const turn: Turn = switch (foreground) {
             .prompt => .idle,
             .command => .working,
             .interactive => if (self.last_output_ms != 0 and now_ms -| self.last_output_ms < quiet_after_ms)
                 .working
             else
-                .waiting_input,
+                .waiting,
         };
+        if (turn != self.turn) {
+            self.turn = turn;
+            // The wait began with the last output, not when the silence was noticed.
+            self.turn_since_ms = if (turn == .waiting and self.last_output_ms != 0) self.last_output_ms else now_ms;
+        }
+        if (self.activity == .policy_denied) return;
+        self.activity = switch (turn) {
+            .idle => .idle,
+            .working => .working,
+            .waiting => .waiting_input,
+        };
+    }
+
+    /// Returns whether what the UI shows about the processes changed.
+    pub fn sampleProcesses(self: *PaneTelemetry, now_ms: i64) bool {
+        if (self.last_sample_ms) |last| if (now_ms -| last < sample_every_ms) return false;
+        self.last_sample_ms = now_ms;
+        const measure = if (self.last_memory_ms) |last| now_ms -| last >= memory_every_ms else true;
+        if (measure) self.last_memory_ms = now_ms;
+        const before = self.processes;
+        const rss_before = self.rss_kib;
+        self.processes = proc_tree.sample(self.pid, measure);
+        if (self.processes.memory_kib) |kib| self.rss_kib = kib;
+        return before.provider != self.processes.provider or
+            rss_before / 1024 != self.rss_kib / 1024 or
+            !std.mem.eql(u8, before.program(), self.processes.program());
     }
 };
 
@@ -126,29 +168,6 @@ fn readProc(path: [:0]const u8, buf: []u8) []const u8 {
     defer _ = linux.close(fd);
     const n = linux.read(fd, buf.ptr, buf.len);
     return if (linux.errno(n) == .SUCCESS) buf[0..n] else "";
-}
-
-/// Read resident set size in KiB from `/proc/<pid>/statm`.
-pub fn readProcRssKib(pid: i32) u64 {
-    if (pid <= 0) return 0;
-    var path_buf: [64]u8 = undefined;
-    const path = std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "/proc/{d}/statm", .{pid}) catch return 0;
-    path_buf[path.len] = 0;
-
-    const opened = linux.open(@ptrCast(&path_buf), .{ .CLOEXEC = true }, 0);
-    if (linux.errno(opened) != .SUCCESS) return 0;
-    const fd: i32 = @intCast(opened);
-    defer _ = linux.close(fd);
-
-    var buf: [256]u8 = undefined;
-    const amount = linux.read(fd, &buf, buf.len);
-    if (linux.errno(amount) != .SUCCESS or amount == 0 or amount > buf.len) return 0;
-    const contents = buf[0..amount];
-    var fields = std.mem.tokenizeScalar(u8, contents, ' ');
-    _ = fields.next() orelse return 0;
-    const resident_text = fields.next() orelse return 0;
-    const pages = std.fmt.parseInt(u64, resident_text, 10) catch return 0;
-    return std.math.mul(u64, pages, 4) catch std.math.maxInt(u64);
 }
 
 const ReceiptLine = struct {
@@ -402,11 +421,6 @@ fn receiptJson(seq: u64, decision: []const u8, reason: []const u8, cwd: []const 
     );
 }
 
-test "readProcRssKib reads this process and returns zero for missing pid" {
-    try std.testing.expect(readProcRssKib(linux.getpid()) > 0);
-    try std.testing.expectEqual(@as(u64, 0), readProcRssKib(99_999_999));
-}
-
 test "receipt tailer processes allow and deny entries incrementally" {
     const root = try tempRoot("tail");
     defer std.testing.allocator.free(root);
@@ -542,6 +556,13 @@ test "telemetry activity transitions and compact status formatting" {
     telemetry.noteOutput(91_000 + echo_window_ms);
     telemetry.tickActivity(91_000 + echo_window_ms, 100, .interactive);
     try std.testing.expectEqual(AgentActivity.working, telemetry.activity);
+
+    // A denial stays on screen, but the turn keeps moving underneath it.
+    telemetry.activity = .policy_denied;
+    telemetry.tickActivity(95_000, 100, .interactive);
+    try std.testing.expectEqual(AgentActivity.policy_denied, telemetry.activity);
+    try std.testing.expectEqual(Turn.waiting, telemetry.turn);
+    try std.testing.expectEqual(@as(i64, 91_000 + echo_window_ms), telemetry.turn_since_ms);
 
     telemetry.total_receipts = 13;
     telemetry.denied_count = 1;
