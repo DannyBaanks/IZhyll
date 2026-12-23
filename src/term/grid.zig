@@ -1,6 +1,13 @@
 //! Terminal cell grid, scrollback, and primary/alternate screen handling.
 const std = @import("std");
 const contracts = @import("contracts.zig");
+const unicode = @import("unicode.zig");
+
+/// A character made of several codepoints. Unused slots stay 0 so equal clusters compare equal.
+const Cluster = [unicode.max_cluster]u21;
+/// Bounds the memory a program can take by printing distinct clusters. Past it, only the
+/// first codepoint of a new one is kept.
+const max_clusters = 16 * 1024;
 
 pub const Line = struct {
     cells: []contracts.Cell,
@@ -39,6 +46,8 @@ pub const Grid = struct {
     /// Lines the user scrolled back from the live screen; see `viewOffset`.
     view_offset: usize = 0,
     alt_saved_cursor: contracts.CursorState = .{},
+    /// Distinct clusters seen by this grid; `Cell.cluster` is an index plus one.
+    clusters: std.AutoArrayHashMapUnmanaged(Cluster, void) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, cols: u16, rows: u16, max_scrollback: u32) !Grid {
         const actual_cols = @max(cols, 1);
@@ -64,6 +73,7 @@ pub const Grid = struct {
         freeLines(self.allocator, self.primary_lines);
         freeLines(self.allocator, self.alternate_lines);
         freeLines(self.allocator, self.scrollback);
+        self.clusters.deinit(self.allocator);
         self.primary_lines = &.{};
         self.alternate_lines = &.{};
         self.scrollback = &.{};
@@ -219,6 +229,68 @@ pub const Grid = struct {
             self.cursor.col = @intCast(col + w);
         }
         self.dirty = true;
+    }
+
+    /// Every codepoint of a cell. `cell` must outlive the result.
+    pub fn cellCodepoints(self: *const Grid, cell: *const contracts.Cell) []const u21 {
+        if (cell.cluster == 0) return (&cell.codepoint)[0..1];
+        const cluster = &self.clusters.keys()[cell.cluster - 1];
+        return cluster[0 .. std.mem.indexOfScalar(u21, cluster, 0) orelse cluster.len];
+    }
+
+    /// Adds `cp` to the character before the cursor when both form a single one (accents,
+    /// skin tones, joined emoji, flags). Returns false when `cp` stands on its own.
+    pub fn joinPrevious(self: *Grid, cp: u21, auto_wrap: bool) !bool {
+        if (cp < 0x300) return false;
+        var col: usize = self.cursor.col;
+        if (!self.cursor.pending_wrap) {
+            if (col == 0) return false;
+            col -= 1;
+        }
+        var line = &self.activeLines()[self.cursor.row];
+        if (line.cells[col].style.flags.wide_trail and col > 0) col -= 1;
+        var cell = line.cells[col];
+        if (cell.codepoint == ' ' or cell.codepoint == 0) return false;
+
+        const known = self.cellCodepoints(&cell);
+        const join = unicode.joinCluster(known, if (cell.style.flags.wide_lead) 2 else 1, cp);
+        if (join == .none) return false;
+        if (known.len < unicode.max_cluster) {
+            var cluster: Cluster = @splat(0);
+            @memcpy(cluster[0..known.len], known);
+            cluster[known.len] = cp;
+            if (self.clusters.getIndex(cluster)) |index| {
+                cell.cluster = @intCast(index + 1);
+            } else if (self.clusters.count() < max_clusters) {
+                try self.clusters.put(self.allocator, cluster, {});
+                cell.cluster = @intCast(self.clusters.count());
+            }
+        }
+        self.dirty = true;
+        if (join == .widen and self.cols > 1) {
+            if (self.cursor.pending_wrap) {
+                // No room for the second column: the whole character moves to the next line.
+                line.cells[col] = self.blankCell();
+                try self.printableWrap();
+                line = &self.activeLines()[self.cursor.row];
+                col = 0;
+                self.clearWideAt(line, 0);
+            }
+            if (col + 1 < self.cols) {
+                self.clearWideAt(line, col + 1);
+                cell.style.flags.wide_lead = true;
+                var trail = cell;
+                trail.codepoint = 0;
+                trail.cluster = 0;
+                trail.style.flags.wide_lead = false;
+                trail.style.flags.wide_trail = true;
+                line.cells[col + 1] = trail;
+                self.cursor.pending_wrap = col + 2 >= self.cols and auto_wrap;
+                self.cursor.col = @intCast(@min(col + 2, self.cols - 1));
+            }
+        }
+        line.cells[col] = cell;
+        return true;
     }
 
     pub fn carriageReturn(self: *Grid) void {
@@ -492,6 +564,11 @@ pub const Grid = struct {
         try list.appendSlice(allocator, buf[0..n]);
     }
 
+    fn appendCell(self: *const Grid, list: *std.ArrayList(u8), allocator: std.mem.Allocator, cell: *const contracts.Cell) !void {
+        if (cell.style.flags.wide_trail) return;
+        for (self.cellCodepoints(cell)) |cp| try utf8Append(list, allocator, cp);
+    }
+
     fn rowCells(self: *const Grid, abs_row: usize) ?[]const contracts.Cell {
         return self.lineAtAbs(abs_row);
     }
@@ -504,10 +581,7 @@ pub const Grid = struct {
             const cells = self.rowCells(first + r).?;
             var end = cells.len;
             while (end > 0 and cells[end - 1].codepoint == ' ' and !cells[end - 1].style.flags.wide_trail) end -= 1;
-            for (cells[0..end]) |cell| {
-                if (cell.style.flags.wide_trail) continue;
-                try utf8Append(&out, allocator, cell.codepoint);
-            }
+            for (cells[0..end]) |*cell| try self.appendCell(&out, allocator, cell);
             if (r + 1 < self.rows) try out.append(allocator, '\n');
         }
         return out.toOwnedSlice(allocator);
@@ -537,9 +611,7 @@ pub const Grid = struct {
                         slice_end -= 1;
                     }
                 }
-                for (cells[lo..slice_end]) |cell| {
-                    if (!cell.style.flags.wide_trail) try utf8Append(&out, allocator, cell.codepoint);
-                }
+                for (cells[lo..slice_end]) |*cell| try self.appendCell(&out, allocator, cell);
             }
             if (row < last_row) {
                 if (!line.wrapped) try out.append(allocator, '\n');
@@ -578,18 +650,19 @@ pub const Grid = struct {
             const cells = self.lineAtAbs(row).?;
             var text: std.ArrayList(u8) = .empty;
             defer text.deinit(allocator);
-            const offsets = try allocator.alloc(u16, cells.len + 1);
-            defer allocator.free(offsets);
-            for (cells, 0..) |cell, col| {
-                offsets[col] = @intCast(col);
-                if (!cell.style.flags.wide_trail) try utf8Append(&text, allocator, cell.codepoint);
+            // Column of each byte of `text`, plus the end of the line.
+            var columns: std.ArrayList(u16) = .empty;
+            defer columns.deinit(allocator);
+            for (cells, 0..) |*cell, col| {
+                try self.appendCell(&text, allocator, cell);
+                try columns.appendNTimes(allocator, @intCast(col), text.items.len - columns.items.len);
             }
-            offsets[cells.len] = @intCast(cells.len);
+            try columns.append(allocator, @intCast(cells.len));
             var pos: usize = 0;
             while (pos + needle.len <= text.items.len and matches.items.len < max_results) {
                 const found = std.mem.indexOfPos(u8, text.items, pos, needle) orelse break;
-                const start_col = byteOffsetToCol(text.items, found);
-                const end_col = byteOffsetToCol(text.items, found + needle.len);
+                const start_col = columns.items[found];
+                const end_col = columns.items[found + needle.len];
                 try matches.append(allocator, .{
                     .abs_row = row,
                     .col_start = @intCast(start_col),
@@ -599,18 +672,6 @@ pub const Grid = struct {
             }
         }
         return matches.toOwnedSlice(allocator);
-    }
-
-    fn byteOffsetToCol(bytes: []const u8, offset: usize) usize {
-        var col: usize = 0;
-        var i: usize = 0;
-        while (i < @min(offset, bytes.len)) {
-            const c = bytes[i];
-            const n: usize = if (c < 0x80) 1 else if (c < 0xe0) 2 else if (c < 0xf0) 3 else 4;
-            i += n;
-            col += 1;
-        }
-        return col;
     }
 
     pub fn resize(self: *Grid, new_cols: u16, new_rows: u16) !void {
@@ -924,4 +985,66 @@ test "selection extraction and scrollback search" {
     defer testing.allocator.free(hits);
     try testing.expectEqual(@as(usize, 1), hits.len);
     try testing.expectEqual(@as(usize, 1), hits[0].abs_row);
+}
+
+fn writeText(g: *Grid, text: []const u8) !void {
+    var it = (try std.unicode.Utf8View.init(text)).iterator();
+    while (it.nextCodepoint()) |cp| {
+        if (try g.joinPrevious(cp, true)) continue;
+        const w = unicode.charWidth(cp);
+        if (w > 0) try g.putChar(cp, w, true);
+    }
+}
+
+test "characters of several codepoints take one cell and copy whole" {
+    var g = try Grid.init(testing.allocator, 20, 2, 10);
+    defer g.deinit();
+    const text = "👨‍👩‍👧👍🏽⚠️🇲🇽1️⃣e\u{0301}x";
+    try writeText(&g, text);
+    try testing.expectEqual(@as(u16, 12), g.cursor.col);
+    try testing.expectEqual(@as(u21, 'e'), g.cellAt(0, 10).codepoint);
+    const copied = try g.extractSelectionUtf8(testing.allocator, .{ .abs_row = 0, .col = 0 }, .{ .abs_row = 0, .col = 11 });
+    defer testing.allocator.free(copied);
+    try testing.expectEqualStrings(text, copied);
+    const hits = try g.searchUtf8(testing.allocator, "x", 8);
+    defer testing.allocator.free(hits);
+    try testing.expectEqual(@as(u16, 11), hits[0].col_start);
+
+    // Overwriting drops the whole character, and resizing keeps the others.
+    g.setCursor(0, 1);
+    try writeText(&g, "z");
+    try testing.expectEqual(@as(u21, ' '), g.cellAt(0, 0).codepoint);
+    try testing.expectEqual(@as(u16, 0), g.cellAt(0, 0).cluster);
+    try g.resize(24, 2);
+    const dump = try g.dumpViewportUtf8(testing.allocator);
+    defer testing.allocator.free(dump);
+    try testing.expectEqualStrings(" z👍🏽⚠️🇲🇽1️⃣e\u{0301}x\n", dump);
+}
+
+test "an emoji that widens at the right margin moves to the next line" {
+    var g = try Grid.init(testing.allocator, 4, 2, 10);
+    defer g.deinit();
+    try writeText(&g, "abc⚠️d");
+    try testing.expectEqual(@as(u21, ' '), g.cellAt(0, 3).codepoint);
+    try testing.expectEqual(@as(u21, '⚠'), g.cellAt(1, 0).codepoint);
+    try testing.expect(g.cellAt(1, 1).style.flags.wide_trail);
+    try testing.expectEqual(@as(u21, 'd'), g.cellAt(1, 2).codepoint);
+
+    var narrow = try Grid.init(testing.allocator, 1, 1, 0);
+    defer narrow.deinit();
+    try writeText(&narrow, "⚠️🇲🇽");
+}
+
+test "endless marks and distinct clusters stay bounded" {
+    var g = try Grid.init(testing.allocator, 8, 1, 0);
+    defer g.deinit();
+    try g.putChar('a', 1, true);
+    for (0..100) |_| try testing.expect(try g.joinPrevious(0x301, true));
+    try testing.expectEqual(@as(usize, unicode.max_cluster), g.cellCodepoints(&g.primary_lines[0].cells[0]).len);
+    for (0x4E00..0x4E00 + max_clusters + 50) |cp| {
+        g.setCursor(0, 0);
+        try g.putChar(@intCast(cp), 2, true);
+        _ = try g.joinPrevious(0x301, true);
+    }
+    try testing.expectEqual(@as(usize, max_clusters), g.clusters.count());
 }

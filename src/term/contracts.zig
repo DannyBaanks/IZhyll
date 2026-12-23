@@ -78,6 +78,8 @@ pub const Style = struct {
 
 pub const Cell = struct {
     codepoint: u21 = ' ',
+    /// Id of the full character in `Grid` when it has more than one codepoint; 0 otherwise.
+    cluster: u16 = 0,
     style: Style = .{},
     hyperlink_id: u32 = 0,
 

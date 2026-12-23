@@ -139,6 +139,7 @@ python3 -I ops/package_deb.py --version 1.0.0 --out dist/izhyll-console_1.0.0_am
 - **Barra inferior**: muestra la carpeta y, si es un repositorio, la rama de git (o el commit corto si no hay rama). `Undo (N)` aparece solo si la papelera tiene algo; los contadores de recibos, solo si hay alguno.
 - **Estado de cada panel**: `idle` (la shell espera en el prompt), `working` (hay un comando corriendo, aunque no imprima nada), `waiting` (un agente, editor o petición de contraseña lleva 1.5 s callado: probablemente te espera a ti), `denied` y `exited`.
 - **Hot-reload**: edita `~/.config/izhyll/ui.json` (temas `midnight`/`nebius`/`nord`/`gruvbox`/`paper`, `tab_position`, fuente) y la consola recarga en vivo sin cerrar tus sesiones.
+- **Emoji y acentos**: los emojis compuestos (familias, tonos de piel, banderas, teclas), `⚠️` y las letras con acento combinado ocupan un solo carácter y se copian completos. Un programa que calcule anchos con `wcwidth` clásico, como la edición de línea de bash, puede contar más columnas en los compuestos. El árabe, el hebreo y el hindi todavía no se ordenan ni se unen bien.
 - **Builtins diarios 1:1 (M5)**: `source`/`.`, `eval`, `exec`, `shift`, `read [-r -p -n]`, `printf`, `type`, `command`, `local` en funciones, `[[ ... ]]` con glob `==` y regex Thompson-NFA `=~` (`$BASH_REMATCH_0..N`), `"$@"` sin word-splitting, e historial persistente en `~/.local/share/izhyll/history` con redacción automática de credenciales (también en `--readonly`; una línea que empieza con espacio no se guarda).
 
 ## Límites conocidos

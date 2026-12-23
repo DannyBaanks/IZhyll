@@ -1,5 +1,6 @@
 const std = @import("std");
 const types = @import("types.zig");
+const unicode = @import("../term/unicode.zig");
 
 const c = @cImport({
     @cInclude("fontconfig/fontconfig.h");
@@ -123,6 +124,13 @@ pub const FontConfig = struct {
     initial_atlas_size: u16 = 512,
 };
 
+/// A glyph of a cluster and its offset from the cell origin (y grows downward).
+pub const PlacedGlyph = struct { glyph: types.AtlasGlyph, dx: i32 = 0, dy: i32 = 0 };
+const ClusterKey = struct { codepoints: [unicode.max_cluster]u21, bold: bool, cells: u8 };
+const ClusterGlyphs = struct { items: [max_cluster_glyphs]PlacedGlyph, len: usize };
+const max_cluster_glyphs = 4;
+const max_cached_clusters = 4096;
+
 const GlyphMap = std.AutoHashMap(u64, types.AtlasGlyph);
 
 /// The atlas is RGBA: masks repeat their coverage in every channel, emoji keep their colors.
@@ -131,14 +139,16 @@ pub const bytes_per_pixel = 4;
 const main_slot: u16 = std.math.maxInt(u16);
 const max_fallback_faces = 64;
 
+const FallbackKey = struct { cp: u21, emoji: bool };
+
 /// System fonts for codepoints the configured font lacks. Loaded on first need.
 const Fallback = struct {
     loaded: bool = false,
     config: ?*c.FcConfig = null,
     text_fonts: ?*c.FcFontSet = null,
     emoji_fonts: ?*c.FcFontSet = null,
-    faces: std.ArrayList(struct { pattern: ?*c.FcPattern, face: ?c.FT_Face }) = .empty,
-    by_codepoint: std.AutoHashMap(u21, u16),
+    faces: std.ArrayList(struct { pattern: ?*c.FcPattern, face: ?c.FT_Face, hb_font: ?*c.hb_font_t = null }) = .empty,
+    by_codepoint: std.AutoHashMap(FallbackKey, u16),
 };
 
 fn sortedFonts(config: ?*c.FcConfig, family: [:0]const u8) ?*c.FcFontSet {
@@ -201,6 +211,7 @@ pub const FontAtlas = struct {
     dirty: bool = true,
     generation: u64 = 0,
     glyphs: GlyphMap,
+    clusters: std.AutoHashMapUnmanaged(ClusterKey, ClusterGlyphs) = .empty,
     fallback: Fallback,
     char_size: c_long,
     dpi: u16,
@@ -247,7 +258,9 @@ pub const FontAtlas = struct {
 
     pub fn deinit(self: *FontAtlas) void {
         self.glyphs.deinit();
+        self.clusters.deinit(self.allocator);
         for (self.fallback.faces.items) |entry| {
+            if (entry.hb_font) |font| c.hb_font_destroy(font);
             if (entry.face) |face| _ = c.FT_Done_Face(face);
         }
         self.fallback.faces.deinit(self.allocator);
@@ -316,10 +329,89 @@ pub const FontAtlas = struct {
         return self.rasterize(main_slot, self.face, resolved, false, 1);
     }
 
+    /// Glyphs for a character of one or more codepoints that owns `cells` columns.
+    /// The result is valid until the next call.
+    pub fn getOrRasterizeCluster(self: *FontAtlas, codepoints: []const u21, bold: bool, cells: u8) ![]const PlacedGlyph {
+        var key = ClusterKey{ .codepoints = @splat(0), .bold = bold, .cells = cells };
+        const count = @min(codepoints.len, unicode.max_cluster);
+        @memcpy(key.codepoints[0..count], codepoints[0..count]);
+        if (self.clusters.getPtr(key)) |known| return known.items[0..known.len];
+
+        var made = ClusterGlyphs{ .items = undefined, .len = 0 };
+        self.shapeCluster(codepoints[0..count], bold, cells, &made) catch |err| switch (err) {
+            error.OutOfMemory, error.AtlasFull => return err,
+            else => made.len = 0,
+        };
+        if (made.len == 0) {
+            made.items[0] = .{ .glyph = try self.getOrRasterizeCell(codepoints[0], bold, cells) };
+            made.len = 1;
+        }
+        if (self.clusters.count() >= max_cached_clusters) self.clusters.clearRetainingCapacity();
+        const entry = try self.clusters.getOrPut(self.allocator, key);
+        entry.value_ptr.* = made;
+        return entry.value_ptr.items[0..made.len];
+    }
+
+    /// Leaves `out` empty when no font draws the cluster as a unit.
+    fn shapeCluster(self: *FontAtlas, codepoints: []const u21, bold: bool, cells: u8, out: *ClusterGlyphs) !void {
+        if (codepoints.len < 2) return;
+        const base = codepoints[0];
+        const has = struct {
+            fn has(list: []const u21, cp: u21) bool {
+                return std.mem.indexOfScalar(u21, list, cp) != null;
+            }
+        }.has;
+        const emoji = !has(codepoints, 0xFE0E) and (has(codepoints, 0xFE0F) or (cells == 2 and isEmojiBlock(base)));
+        var slot = main_slot;
+        var face = self.face;
+        var hb_font = self.hb_font;
+        if (emoji or c.FT_Get_Char_Index(self.face, base) == 0) {
+            slot = self.fallbackSlot(base, emoji) orelse return;
+            const entry = &self.fallback.faces.items[slot];
+            face = entry.face.?;
+            if (entry.hb_font == null) entry.hb_font = c.hb_ft_font_create_referenced(face);
+            hb_font = entry.hb_font orelse return;
+        }
+
+        const buffer = c.hb_buffer_create() orelse return;
+        defer c.hb_buffer_destroy(buffer);
+        for (codepoints, 0..) |cp, index| c.hb_buffer_add(buffer, cp, @intCast(index));
+        c.hb_buffer_set_content_type(buffer, c.HB_BUFFER_CONTENT_TYPE_UNICODE);
+        c.hb_buffer_guess_segment_properties(buffer);
+        c.hb_shape(hb_font, buffer, null, 0);
+        var count: c_uint = 0;
+        const infos = c.hb_buffer_get_glyph_infos(buffer, &count);
+        const positions = c.hb_buffer_get_glyph_positions(buffer, &count);
+        if (count == 0 or infos[0].codepoint == 0) return;
+        if (slot != main_slot) {
+            // Fallback glyphs are fitted to the cell one by one, so parts cannot be aligned.
+            // A joined emoji the font lacks shows its first person or symbol.
+            if (count > 1 and !emoji) return;
+            out.items[0] = .{ .glyph = try self.rasterize(slot, face, infos[0].codepoint, bold, cells) };
+            out.len = 1;
+            return;
+        }
+        if (count > max_cluster_glyphs) return;
+        var pen: i32 = 0;
+        for (0..count) |index| {
+            if (infos[index].codepoint == 0) {
+                out.len = 0;
+                return;
+            }
+            out.items[index] = .{
+                .glyph = try self.rasterize(slot, face, infos[index].codepoint, bold, cells),
+                .dx = @divTrunc(pen + positions[index].x_offset + 32, 64),
+                .dy = -@divTrunc(positions[index].y_offset + 32, 64),
+            };
+            out.len = index + 1;
+            pen += positions[index].x_advance;
+        }
+    }
+
     /// Index in `fallback.faces` of the best system font for `cp`, or null when none has it.
     fn fallbackSlot(self: *FontAtlas, cp: u21, emoji: bool) ?u16 {
         const fb = &self.fallback;
-        if (fb.by_codepoint.get(cp)) |known| return if (known == main_slot) null else known;
+        if (fb.by_codepoint.get(.{ .cp = cp, .emoji = emoji })) |known| return if (known == main_slot) null else known;
         if (!fb.loaded) {
             fb.loaded = true;
             fb.config = c.FcInitLoadConfigAndFonts();
@@ -344,7 +436,7 @@ pub const FontAtlas = struct {
                 }
             }
         }
-        fb.by_codepoint.put(cp, found) catch {};
+        fb.by_codepoint.put(.{ .cp = cp, .emoji = emoji }, found) catch {};
         return if (found == main_slot) null else found;
     }
 
@@ -627,7 +719,7 @@ test "fallback glyphs fit their cells and emoji keep color" {
     for ([_]u21{ 0x6F22, 0x5B57, 0x1F680, 0x2705 }) |cp| {
         const glyph = try atlas.getOrRasterizeCell(cp, false, 2);
         try std.testing.expectEqual(glyph, try atlas.getOrRasterizeCell(cp, false, 2));
-        const known = atlas.fallback.by_codepoint.get(cp).?;
+        const known = atlas.fallback.by_codepoint.get(.{ .cp = cp, .emoji = isEmojiBlock(cp) }).?;
         if (known == main_slot) continue; // This machine has no font for it.
         try std.testing.expect(glyph.width > 0 and glyph.bearing_x >= 0);
         try std.testing.expect(@as(i32, glyph.bearing_x) + glyph.width <= 2 * @as(i32, metrics.width_px));
@@ -643,4 +735,34 @@ test "fallback glyphs fit their cells and emoji keep color" {
     }
     // Private use: no font is expected to have it, and the lookup must still end in a glyph.
     _ = try atlas.getOrRasterizeCell(0x10FFFD, false, 1);
+}
+
+test "clusters become one color emoji, and accents keep their letter" {
+    var atlas = try FontAtlas.init(std.testing.allocator, .{});
+    defer atlas.deinit();
+    const plain = try atlas.getOrRasterizeCell(0x1F44D, false, 2);
+    // Text first, so its cached font cannot leak into the emoji version.
+    const heart = try atlas.getOrRasterizeCell(0x2764, false, 1);
+    try std.testing.expect(!heart.is_color);
+    if (plain.is_color) {
+        const samples = [_][]const u21{
+            &.{ 0x1F44D, 0x1F3FD },
+            &.{ 0x1F468, 0x200D, 0x1F469, 0x200D, 0x1F467 },
+            &.{ 0x2764, 0xFE0F },
+            &.{ 0x1F1F2, 0x1F1FD },
+            &.{ '1', 0xFE0F, 0x20E3 },
+        };
+        for (samples) |cluster| {
+            const placed = try atlas.getOrRasterizeCluster(cluster, false, 2);
+            try std.testing.expectEqual(@as(usize, 1), placed.len);
+            try std.testing.expect(placed[0].glyph.is_color);
+            try std.testing.expect(!std.meta.eql(plain, placed[0].glyph));
+        }
+        const man = try atlas.getOrRasterizeCell(0x1F468, false, 2);
+        const family = (try atlas.getOrRasterizeCluster(samples[1], false, 2))[0].glyph;
+        try std.testing.expect(!std.meta.eql(man, family));
+    }
+    const accented = try atlas.getOrRasterizeCluster(&.{ 'e', 0x301 }, false, 1);
+    const letter = try atlas.getOrRasterizeCell('e', false, 1);
+    try std.testing.expect(accented.len > 1 or !std.meta.eql(letter, accented[0].glyph));
 }

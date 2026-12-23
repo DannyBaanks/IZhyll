@@ -311,18 +311,37 @@ fn drawTextRun(
 ) !void {
     if (max_width_px <= 0 or text.len == 0) return;
     var x = start_x;
-    var view = std.unicode.Utf8View.initUnchecked(text);
-    var it = view.iterator();
-    while (it.nextCodepoint()) |cp| {
-        const cells = term_unicode.charWidth(cp);
-        if (cells == 0) continue;
+    var it = term_unicode.ClusterIterator{ .bytes = text };
+    while (it.next()) |cluster| {
+        const cells = cluster.width;
         const advance = @as(i32, metrics.width_px) * cells;
         if (x + advance > start_x + max_width_px) break;
-        if (cp != ' ') {
-            const glyph = atlas.getOrRasterizeCell(cp, bold, cells) catch continue;
-            try batch.pushGlyph(allocator, x, start_y, metrics, glyph, atlas.atlas_width, atlas.atlas_height, color);
-        }
+        try drawCluster(allocator, batch, atlas, metrics, x, start_y, cluster.codepoints, cells, color, bold);
         x += advance;
+    }
+}
+
+/// Draws one character; a glyph no font can provide leaves its cells empty.
+fn drawCluster(
+    allocator: std.mem.Allocator,
+    batch: *gl_renderer.RenderBatch,
+    atlas: *font_atlas.FontAtlas,
+    metrics: ui_types.CellMetrics,
+    x: i32,
+    y: i32,
+    codepoints: []const u21,
+    cells: u8,
+    color: ui_types.Rgba,
+    bold: bool,
+) !void {
+    if (codepoints.len == 1) {
+        if (codepoints[0] == ' ') return;
+        const glyph = atlas.getOrRasterizeCell(codepoints[0], bold, cells) catch return;
+        return batch.pushGlyph(allocator, x, y, metrics, glyph, atlas.atlas_width, atlas.atlas_height, color);
+    }
+    const placed = atlas.getOrRasterizeCluster(codepoints, bold, cells) catch return;
+    for (placed) |item| {
+        try batch.pushGlyph(allocator, x + item.dx, y + item.dy, metrics, item.glyph, atlas.atlas_width, atlas.atlas_height, color);
     }
 }
 
@@ -760,8 +779,7 @@ fn buildFrameBatch(
             const cy = px_rect.y + @as(i32, @intCast(r)) * cell_h;
             const abs_row = view_top + r;
             const line = grid.lineAtAbs(abs_row) orelse continue;
-            for (0..@min(cols, line.len)) |c| {
-                const cell = line[c];
+            for (line[0..@min(cols, line.len)], 0..) |*cell, c| {
                 if (cell.style.flags.wide_trail) continue;
                 const cx = px_rect.x + @as(i32, @intCast(c)) * cell_w;
                 var fg = resolveTermColor(cell.style.fg, ui.theme.fg, &ui.theme);
@@ -783,8 +801,8 @@ fn buildFrameBatch(
                 if (!cell.style.flags.hidden and cell.codepoint != ' ' and cell.codepoint != 0) {
                     const drew_box = try batch.pushBoxDrawing(allocator, cell.codepoint, cx, cy, metrics, fg);
                     if (!drew_box) {
-                        const glyph = atlas.getOrRasterizeCell(cell.codepoint, cell.style.flags.bold, if (cell.style.flags.wide_lead) 2 else 1) catch continue;
-                        try batch.pushGlyph(allocator, cx, cy, metrics, glyph, atlas.atlas_width, atlas.atlas_height, fg);
+                        const span: u8 = if (cell.style.flags.wide_lead) 2 else 1;
+                        try drawCluster(allocator, batch, atlas, metrics, cx, cy, grid.cellCodepoints(cell), span, fg, cell.style.flags.bold);
                     }
                 }
                 if (cell.style.flags.underline != .none) {

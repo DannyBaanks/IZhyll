@@ -90,8 +90,9 @@ pub const Emulator = struct {
     pub fn onAction(self: *Emulator, action: contracts.VtAction) void {
         switch (action) {
             .print => |cp| {
+                const joined = self.grid.joinPrevious(cp, self.modes.auto_wrap) catch false;
                 const w = unicode.charWidth(cp);
-                if (w > 0) {
+                if (!joined and w > 0) {
                     self.grid.putChar(cp, w, self.modes.auto_wrap) catch {};
                 }
             },
