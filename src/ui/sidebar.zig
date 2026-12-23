@@ -483,6 +483,8 @@ pub const Menu = struct {
     agent_mode: []const u8,
 };
 
+const menu_order = [_]Provider{ .claude, .codex, .agy, .terminal };
+
 /// Call after `beginOverlay`: it covers the terminal.
 pub fn emitMenu(scene: *Scene, menu: Menu) !void {
     const m = scene.metrics;
@@ -491,7 +493,8 @@ pub fn emitMenu(scene: *Scene, menu: Menu) !void {
     const row_h = m.px(44);
     const heading_h = m.small_h + m.px(14);
     const w = @min(m.px(320), menu.window_w);
-    const h = pad * 2 + heading_h + row_h * 4 + m.px(9);
+    // The folder row, then one per provider.
+    const h = pad * 2 + heading_h + row_h * @as(i32, 1 + menu_order.len) + m.px(9);
     const box = types.RectPx{
         .x = std.math.clamp(menu.x, 0, @max(0, menu.window_w - w - pad)),
         .y = std.math.clamp(menu.y, 0, @max(0, menu.window_h - h - pad)),
@@ -523,7 +526,7 @@ pub fn emitMenu(scene: *Scene, menu: Menu) !void {
     try scene.fill(.{ .x = x + m.px(8), .y = y, .w = inner_w - m.px(16), .h = 1 }, theme.fg.withAlpha(35), 0);
     y += m.px(5);
 
-    for ([_]Provider{ .claude, .codex, .terminal }) |provider| {
+    for (menu_order) |provider| {
         const row = types.RectPx{ .x = x, .y = y, .w = inner_w, .h = row_h };
         try scene.button(row, .{ .launch = provider }, m.px(9));
         const tile = types.RectPx{ .x = x + m.px(9), .y = y + @divTrunc(row_h - m.px(26), 2), .w = m.px(26), .h = m.px(26) };
@@ -714,7 +717,7 @@ fn markWidth(mark: Mark) i32 {
     };
 }
 
-test "the menu stays in the window and offers the folder and three kinds" {
+test "the menu stays in the window and offers the folder and every kind" {
     for ([_][2]i32{ .{ 1280, 760 }, .{ 400, 300 }, .{ 120, 90 } }) |size| {
         var frame: TestFrame = undefined;
         frame.start();
@@ -722,7 +725,7 @@ test "the menu stays in the window and offers the folder and three kinds" {
         try emitMenu(&frame.scene, .{ .x = 5000, .y = 5000, .window_w = size[0], .window_h = size[1], .folder = "~/x", .terminal_mode = "Solo lectura", .agent_mode = "Puede editar" });
         const box = frame.scene.zones.items[0].rect;
         try std.testing.expect(box.x >= 0 and box.y >= 0 and box.x + box.w <= size[0]);
-        try std.testing.expectEqual(@as(usize, 5), frame.scene.zones.items.len);
+        try std.testing.expectEqual(2 + menu_order.len, frame.scene.zones.items.len);
     }
 }
 

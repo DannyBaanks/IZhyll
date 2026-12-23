@@ -16,7 +16,8 @@ SHELL_BIN = ROOT / "zig-out" / "bin" / "izhyll"
 SHOT_DIR = os.environ.get("IZHYLL_SHOT_DIR")
 PLUS = (252, 28)
 MENU_CLAUDE = (350, 166)
-MENU_TERMINAL = (350, 254)
+MENU_AGY = (350, 254)
+MENU_TERMINAL = (350, 298)
 FOLDER_CHIP = (385, 27)
 # Folders of $HOME in the dialog, in order: bin, My project, other.
 PROJECT_ROW = (300, 131)
@@ -36,9 +37,10 @@ class ConsoleSidebar(unittest.TestCase):
         for folder in (self.project, self.other, self.home / "bin"):
             folder.mkdir()
         # A stand-in agent: the kernel names a script after its file.
-        agent = self.home / "bin" / "claude"
-        agent.write_text('#!/bin/sh\npwd > started\necho no > ../outside\nstty -icanon -echo\nread -r line\n')
-        agent.chmod(0o755)
+        for name in ("claude", "agy"):
+            agent = self.home / "bin" / name
+            agent.write_text('#!/bin/sh\npwd > started\necho "${0##*/}" > agent\necho no > ../outside\nstty -icanon -echo\nread -r line\n')
+            agent.chmod(0o755)
         read_fd, write_fd = os.pipe()
         xvfb = subprocess.Popen(
             ["Xvfb", "-displayfd", str(write_fd), "-screen", "0", "1280x760x24", "-nolisten", "tcp"],
@@ -122,6 +124,15 @@ class ConsoleSidebar(unittest.TestCase):
         time.sleep(0.6)
         self.shot("terminal")
         self.assertFalse((self.project / "readonly").exists())
+
+    def test_menu_starts_agy(self) -> None:
+        self.start(self.project, cwd=self.home)
+        self.click(PLUS)
+        self.click(MENU_AGY)
+        self.assertEqual(self.wait_text(self.project / "agent"), "agy")
+        self.assertFalse((self.home / "outside").exists(), "the session wrote outside its folder")
+        time.sleep(2)
+        self.shot("agy-waiting")
 
     def test_folder_that_does_not_exist_is_an_error(self) -> None:
         bad = subprocess.run([str(CONSOLE_BIN), str(self.home / "missing")], env=self.env, cwd=self.home,
