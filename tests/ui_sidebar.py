@@ -19,6 +19,10 @@ MENU_CLAUDE = (350, 166)
 MENU_AGY = (350, 254)
 MENU_TERMINAL = (350, 298)
 FOLDER_CHIP = (385, 27)
+# With one terminal open, the hibernated session of each dash.
+ASLEEP_CLAUDE = (150, 212)
+ASLEEP_AGY = (150, 268)
+SLEEPER = "d0472c0e-0002"
 # Folders of $HOME in the dialog, in order: bin, My project, other.
 PROJECT_ROW = (300, 131)
 OTHER_ROW = (300, 168)
@@ -39,20 +43,28 @@ class ConsoleSidebar(unittest.TestCase):
         # A stand-in agent: the kernel names a script after its file.
         for name in ("claude", "agy"):
             agent = self.home / "bin" / name
-            agent.write_text('#!/bin/sh\npwd > started\necho "${0##*/}" > agent\necho $$ > "${0##*/}-dash.pid"\necho no > ../outside\nstty -icanon -echo\nread -r line\n')
+            agent.write_text('#!/bin/sh\necho "$*" > args\npwd > started\necho "${0##*/}" > agent\necho $$ > "${0##*/}-dash.pid"\necho no > ../outside\nstty -icanon -echo\nread -r line\n')
             agent.chmod(0o755)
         # Stand-in dashes: they know the agent by its process, as the real ones do.
         for name in ("claude-dash", "agy-dash"):
             dash = self.home / "bin" / name
             dash.write_text(f"""#!/bin/sh
+if [ "$1" = run ]; then
+    echo "$*" >> "$HOME/My project/{name}.run"
+    echo yes > "$HOME/{name}.outside"
+    [ {name} = agy-dash ] && exec agy --conversation "$3"
+    izhyll=$3; cd "$5"; shift 6
+    "$izhyll" --claude -c 'exec "$0" "$@"' claude "$@"
+    exit
+fi
 [ "$*" = "status --json" ] || exit 9
 echo asked >> "$HOME/{name}.asked"
 pid=$(cat "$HOME/My project/{name}.pid" 2>/dev/null || echo null)
 cat <<END
 {{"sessions": [
  {{"session_id": "s1", "state": "IDLE", "title": "Named by {name}", "cwd": "/p", "pid": $pid, "ctx_pct": 84.6}},
- {{"session_id": "s2", "state": "HIBERNATED", "title": "Slept in {name}", "cwd": "/srv/zurl", "pid": null, "ctx_pct": 12.0}},
- {{"session_id": "s3", "state": "SAVED", "title": "Old", "cwd": "/p", "pid": null}}]}}
+ {{"session_id": "{SLEEPER}", "state": "HIBERNATED", "title": "Slept in {name}", "cwd": "$HOME/My project", "pid": null, "ctx_pct": 12.0}},
+ {{"session_id": "s3", "state": "SAVED", "title": "Old", "cwd": "/p", "pid": null}}]$(cat "$HOME/features" 2>/dev/null)}}
 END
 """)
             dash.chmod(0o755)
@@ -146,6 +158,50 @@ END
         time.sleep(0.6)
         self.shot("terminal")
         self.assertFalse((self.project / "readonly").exists())
+
+    def new_dash(self) -> None:
+        (self.home / "features").write_text(', "features": ["izhyll"]')
+
+    def wait_dashes(self) -> None:
+        for name in ("claude-dash", "agy-dash"):
+            self.wait_text(self.home / f"{name}.asked")
+        time.sleep(0.6)
+
+    def test_claude_starts_under_a_dash_that_stays_outside(self) -> None:
+        self.new_dash()
+        self.start(self.project, cwd=self.home)
+        self.wait_dashes()
+        self.click(PLUS)
+        self.click(MENU_CLAUDE)
+        self.assertEqual(self.wait_text(self.project / "started"), str(self.project))
+        self.assertEqual((self.project / "claude-dash.run").read_text(), f"run --izhyll {SHELL_BIN} --cwd {self.project} --\n")
+        self.assertTrue((self.home / "claude-dash.outside").exists(), "the supervisor was locked in")
+        self.assertFalse((self.home / "outside").exists(), "the session wrote outside its folder")
+
+    def test_a_click_wakes_a_sleeping_claude_once(self) -> None:
+        self.new_dash()
+        self.start(cwd=self.home)
+        self.wait_dashes()
+        self.shot("asleep")
+        self.click(ASLEEP_CLAUDE)
+        self.assertEqual(self.wait_text(self.project / "started"), str(self.project))
+        self.assertEqual((self.project / "args").read_text().strip(), f"--resume {SLEEPER}")
+        self.assertFalse((self.home / "outside").exists(), "the session wrote outside its folder")
+        self.shot("awake")
+        self.click(ASLEEP_CLAUDE)
+        time.sleep(0.6)
+        self.assertEqual(len((self.project / "claude-dash.run").read_text().splitlines()), 1)
+
+    def test_a_click_wakes_a_sleeping_agy_inside(self) -> None:
+        self.start(cwd=self.home)
+        self.wait_dashes()
+        # This claude-dash cannot do it yet, so its row does nothing.
+        self.click(ASLEEP_CLAUDE)
+        self.click(ASLEEP_AGY)
+        self.assertEqual(self.wait_text(self.project / "started"), str(self.project))
+        self.assertEqual((self.project / "args").read_text().strip(), f"--conversation {SLEEPER}")
+        self.assertFalse((self.home / "agy-dash.outside").exists(), "agy-dash ran outside izhyll")
+        self.assertFalse((self.project / "claude-dash.run").exists())
 
     def test_menu_starts_agy(self) -> None:
         self.start(self.project, cwd=self.home)

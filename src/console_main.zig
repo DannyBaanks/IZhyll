@@ -516,6 +516,7 @@ fn collectSessions(arena: std.mem.Allocator, mgr: *term_session.SessionManager, 
             .read_only = false,
             .active = false,
             .has_alert = false,
+            .wake_id = if (info.canWake() and (entry[0] != .claude or entry[1].runs_izhyll)) info.session_id else null,
         });
     }
     return sessions.items;
@@ -800,7 +801,10 @@ fn openSession(
     if (sec.mode == .workspace_dev and isAbove(folder, homeFolder())) return ui.askFolder(folder, .{ .launch = kind });
     const argv = switch (kind) {
         .terminal, .read_only, .dev => spawnCommandArgv(allocator, shell_bin, sec, null),
-        .claude => allocator.dupe([]const u8, &.{ shell_bin, "--claude", "-c", "claude" }),
+        .claude => if (ui.claude_dash.runs_izhyll)
+            ui_dash.claudeArgv(allocator, shell_bin, folder, null)
+        else
+            allocator.dupe([]const u8, &.{ shell_bin, "--claude", "-c", "claude" }),
         .codex => allocator.dupe([]const u8, &.{ shell_bin, "--codex", "-c", "codex" }),
         .agy => allocator.dupe([]const u8, &.{ shell_bin, "--agy", "-c", "agy" }),
     } catch return;
@@ -815,6 +819,42 @@ fn openSession(
         .agy => "AGY",
     };
     _ = mgr.spawnWorkspace(name, sec, .{ .argv = argv, .cwd = folder, .cols = cols, .rows = rows }) catch {};
+}
+
+/// Resumes a hibernated session in its own folder.
+fn wakeSession(
+    allocator: std.mem.Allocator,
+    mgr: *term_session.SessionManager,
+    ui: *RuntimeUi,
+    shell_bin: []const u8,
+    base: term_contracts.PaneSecurityProfile,
+    provider: ui_sidebar.Provider,
+    session_id: []const u8,
+    cols: u16,
+    rows: u16,
+) void {
+    const dash = if (provider == .claude) &ui.claude_dash else &ui.agy_dash;
+    const info = dash.asleep(session_id) orelse return;
+    // An agent finds its sessions by folder, so another one would not do.
+    if (isAbove(info.cwd, homeFolder())) return sendDesktopNotificationDetached(allocator, "IZhyll Console", ui.text.wake_in_home);
+    if (!isFolder(allocator, info.cwd)) return sendDesktopNotificationDetached(allocator, "IZhyll Console", ui.text.wake_no_folder);
+    const argv = (if (provider == .claude)
+        ui_dash.claudeArgv(allocator, shell_bin, info.cwd, info.session_id)
+    else
+        ui_dash.agyWakeArgv(allocator, shell_bin, info.cwd, info.session_id)) catch return;
+    defer allocator.free(argv);
+    const sec = sessionSecurity(base, if (provider == .claude) .claude else .agy, info.cwd);
+    _ = mgr.spawnWorkspace(if (provider == .claude) "Claude" else "AGY", sec, .{ .argv = argv, .cwd = info.cwd, .cols = cols, .rows = rows }) catch return;
+    dash.markAwake(info, ui.now_ms);
+}
+
+fn isFolder(allocator: std.mem.Allocator, path: []const u8) bool {
+    const path_z = allocator.dupeZ(u8, path) catch return false;
+    defer allocator.free(path_z);
+    const opened = linux.open(path_z.ptr, .{ .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(opened) != .SUCCESS) return false;
+    _ = linux.close(@intCast(opened));
+    return true;
 }
 
 fn openSplit(
@@ -1601,6 +1641,10 @@ pub fn main(init: std.process.Init) !void {
                                     ui.selection.dragging = false;
                                     mgr.mux.switchWorkspace(id) catch {};
                                     // It may have been hidden while the window changed size.
+                                    syncPaneSizesForLayout(&mgr, &cur_layout, metrics) catch {};
+                                },
+                                .wake => |sleeper| {
+                                    wakeSession(allocator, &mgr, &ui, shell_bin, base_security, sleeper.provider, sleeper.id, init_cols, init_rows);
                                     syncPaneSizesForLayout(&mgr, &cur_layout, metrics) catch {};
                                 },
                                 .pick_folder => executePaletteAction(allocator, .pick_folder, &mgr, &ui, &cfg_watcher, shell_bin, base_security, init_cols, init_rows, @intCast(win_w), @intCast(win_h), metrics),

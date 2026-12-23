@@ -22,6 +22,8 @@ pub const Strings = struct {
     change: []const u8 = "Change",
     pick_folder: [:0]const u8 = "Which folder?",
     no_dialog: []const u8 = "Install zenity to pick folders with the GNOME dialog.",
+    wake_no_folder: []const u8 = "The folder of that session is gone.",
+    wake_in_home: []const u8 = "That session works in your whole home folder. Open it from its dash.",
 };
 
 const spanish = Strings{
@@ -44,6 +46,8 @@ const spanish = Strings{
     .change = "Cambiar",
     .pick_folder = "¿A qué carpeta vamos?",
     .no_dialog = "Instala zenity para elegir carpetas con la ventana de GNOME.",
+    .wake_no_folder = "La carpeta de esa sesión ya no existe.",
+    .wake_in_home = "Esa sesión trabaja en toda tu carpeta personal. Ábrela desde su dash.",
 };
 
 /// `locale` is a value such as "es_MX.UTF-8".

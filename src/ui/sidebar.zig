@@ -27,6 +27,8 @@ pub const Session = struct {
     read_only: bool,
     active: bool,
     has_alert: bool,
+    /// Set when a click can wake it.
+    wake_id: ?[]const u8 = null,
 };
 
 pub const Detail = struct {
@@ -45,6 +47,7 @@ pub const Target = union(enum) {
     toggle_compact,
     new_menu,
     session: u32,
+    wake: struct { provider: Provider, id: []const u8 },
     pick_folder,
     undo_trash,
     open_palette,
@@ -351,7 +354,11 @@ fn emitRow(scene: *Scene, row: types.RectPx, session: Session, compact: bool) !v
         try scene.fill(row, theme.fg.withAlpha(34), radius);
     }
     const asleep = session.turn == .asleep;
-    if (!asleep) try scene.button(row, .{ .session = session.id }, radius);
+    if (!asleep) {
+        try scene.button(row, .{ .session = session.id }, radius);
+    } else if (session.wake_id) |id| {
+        try scene.button(row, .{ .wake = .{ .provider = session.provider, .id = try scene.arena.dupe(u8, id) } }, radius);
+    }
 
     const tile_size = m.px(36);
     const tile = types.RectPx{
@@ -658,18 +665,25 @@ test "sessions are grouped by turn, empty groups are hidden and clicks land on t
     try std.testing.expectEqual(@as(?usize, null), hit(frame.scene.zones.items, 400, 100));
 }
 
-test "context is shown, and a sleeping session is listed last without a click" {
+test "context is shown, and a sleeping session is listed last and wakes only with an id" {
     var frame: TestFrame = undefined;
     frame.start();
     defer frame.deinit();
     var busy = testSession(1, .waiting, "despierta");
     busy.context_pct = 16;
-    const sessions = [_]Session{ testSession(0, .asleep, "zurl"), busy, testSession(2, .idle, "shell") };
+    var sleeper = testSession(0, .asleep, "con id");
+    sleeper.wake_id = "d0472c0e";
+    const sessions = [_]Session{ testSession(0, .asleep, "zurl"), sleeper, busy, testSession(2, .idle, "shell") };
     _ = try emitSidebar(&frame.scene, test_area, &sessions, test_options);
     try std.testing.expectEqual(frame.textY("lugar"), frame.textY("16 %"));
     try std.testing.expect(frame.textY("shell").? < frame.textY("Dormidas").?);
     try std.testing.expect(frame.textY("Dormidas").? < frame.textY("zurl").?);
     try std.testing.expectEqual(@as(?types.RectPx, null), frame.sessionAt(0));
+    const zones = frame.scene.zones.items;
+    const still = zones[hit(zones, 100, frame.textY("zurl").?).?].target;
+    try std.testing.expectEqual(Target.surface, still);
+    const wakes = zones[hit(zones, 100, frame.textY("con id").?).?].target;
+    try std.testing.expectEqualStrings("d0472c0e", wakes.wake.id);
 }
 
 test "a long list scrolls to its end and never draws over the head" {
