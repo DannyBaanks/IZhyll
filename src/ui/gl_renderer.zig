@@ -9,8 +9,12 @@ pub const solid_vertex_shader =
     \\#version 330 core
     \\layout (location = 0) in vec4 i_rect;
     \\layout (location = 1) in vec4 i_color;
+    \\layout (location = 2) in vec2 i_shape;
     \\uniform vec2 u_viewport;
     \\out vec4 v_color;
+    \\out vec2 v_from_center;
+    \\flat out vec2 v_half_size;
+    \\flat out vec2 v_shape;
     \\const vec2 corners[6] = vec2[6](
     \\    vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(1.0, 1.0),
     \\    vec2(0.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 1.0));
@@ -20,14 +24,31 @@ pub const solid_vertex_shader =
     \\                    1.0 - pixel.y / u_viewport.y * 2.0);
     \\    gl_Position = vec4(ndc, 0.0, 1.0);
     \\    v_color = i_color;
+    \\    v_half_size = i_rect.zw * 0.5;
+    \\    v_from_center = pixel - i_rect.xy - v_half_size;
+    \\    v_shape = i_shape;
     \\}
 ;
 
 pub const solid_fragment_shader =
     \\#version 330 core
     \\in vec4 v_color;
+    \\in vec2 v_from_center;
+    \\flat in vec2 v_half_size;
+    \\flat in vec2 v_shape;
     \\out vec4 out_color;
-    \\void main() { out_color = v_color; }
+    \\void main() {
+    \\    float radius = v_shape.x;
+    \\    float stroke = v_shape.y;
+    \\    float alpha = 1.0;
+    \\    if (radius > 0.0 || stroke > 0.0) {
+    \\        vec2 q = abs(v_from_center) - v_half_size + radius;
+    \\        float edge = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
+    \\        alpha = clamp(0.5 - edge, 0.0, 1.0);
+    \\        if (stroke > 0.0) alpha *= clamp(0.5 + edge + stroke, 0.0, 1.0);
+    \\    }
+    \\    out_color = vec4(v_color.rgb, v_color.a * alpha);
+    \\}
 ;
 
 pub const glyph_vertex_shader =
@@ -196,6 +217,11 @@ pub const RenderBatch = struct {
     }
 
     pub fn pushSolid(self: *RenderBatch, allocator: std.mem.Allocator, rect: types.RectPx, color: types.Rgba) !void {
+        return self.pushRounded(allocator, rect, color, 0, 0);
+    }
+
+    /// Rectangle with round corners; `stroke` > 0 draws only an outline that wide.
+    pub fn pushRounded(self: *RenderBatch, allocator: std.mem.Allocator, rect: types.RectPx, color: types.Rgba, radius: i32, stroke: i32) !void {
         const rgba = color.toNorm();
         try self.solids.append(allocator, .{
             .x = @floatFromInt(rect.x),
@@ -206,6 +232,8 @@ pub const RenderBatch = struct {
             .g = rgba[1],
             .b = rgba[2],
             .a = rgba[3],
+            .radius = @floatFromInt(@min(radius, @divTrunc(@min(rect.w, rect.h) + 1, 2))),
+            .stroke = @floatFromInt(stroke),
         });
     }
 
@@ -449,6 +477,7 @@ pub const GlRenderer = struct {
         gl.bind_buffer(GL_ARRAY_BUFFER, renderer.solid_vbo);
         configureAttribute(gl, 0, 4, @offsetOf(types.SolidQuad, "x"), @sizeOf(types.SolidQuad));
         configureAttribute(gl, 1, 4, @offsetOf(types.SolidQuad, "r"), @sizeOf(types.SolidQuad));
+        configureAttribute(gl, 2, 2, @offsetOf(types.SolidQuad, "radius"), @sizeOf(types.SolidQuad));
 
         gl.gen_vertex_arrays(1, @ptrCast(&renderer.glyph_vao));
         gl.gen_buffers(1, @ptrCast(&renderer.glyph_vbo));

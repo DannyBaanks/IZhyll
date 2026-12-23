@@ -78,6 +78,10 @@ pub const SolidQuad = extern struct {
     g: f32,
     b: f32,
     a: f32,
+    /// Corner radius in pixels; 0 keeps square corners.
+    radius: f32 = 0,
+    /// Width of the outline in pixels; 0 fills the rectangle.
+    stroke: f32 = 0,
 };
 
 /// Instanced textured glyph quad referencing the font atlas texture.
@@ -231,6 +235,6 @@ test "ThemeColors resolves ANSI, 6x6x6 cube, and grayscale cleanly" {
 }
 
 test "SolidQuad and GlyphQuad have tight extern layout for OpenGL VBOs" {
-    try std.testing.expectEqual(@as(usize, 32), @sizeOf(SolidQuad));
+    try std.testing.expectEqual(@as(usize, 40), @sizeOf(SolidQuad));
     try std.testing.expectEqual(@as(usize, 52), @sizeOf(GlyphQuad));
 }

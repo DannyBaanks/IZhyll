@@ -1,6 +1,7 @@
 const std = @import("std");
 const types = @import("types.zig");
 const unicode = @import("../term/unicode.zig");
+const icons = @import("icons.zig");
 
 const c = @cImport({
     @cInclude("fontconfig/fontconfig.h");
@@ -117,6 +118,26 @@ pub const ShapedGlyph = struct {
     y_offset_px: i16,
 };
 
+/// Proportional text of the interface. The terminal itself stays monospaced.
+pub const UiFont = enum { body, strong, small };
+
+pub const UiLine = struct { height: i32, ascent: i32 };
+
+/// A line of interface text; glyph positions are relative to its left end and baseline.
+pub const UiRun = struct {
+    glyphs: []PlacedGlyph,
+    width: i32,
+
+    pub fn deinit(self: UiRun, allocator: std.mem.Allocator) void {
+        allocator.free(self.glyphs);
+    }
+};
+
+const UiFace = struct { face: c.FT_Face, hb_font: *c.hb_font_t };
+
+/// First installed one wins; the last is whatever the system calls sans-serif.
+const ui_families = [_][:0]const u8{ "Ubuntu Sans", "Ubuntu", "Adwaita Sans", "Cantarell", "Inter", "sans-serif" };
+
 pub const FontConfig = struct {
     family: []const u8 = "DejaVu Sans Mono",
     size_pt: u16 = 12,
@@ -138,6 +159,10 @@ pub const bytes_per_pixel = 4;
 /// Slot of the configured font; fallback fonts use their index in `Fallback.faces`.
 const main_slot: u16 = std.math.maxInt(u16);
 const max_fallback_faces = 64;
+const icon_slot: u16 = main_slot - 1;
+const ui_slots = main_slot - 8;
+/// From this slot on, glyphs keep the size their font gives them.
+const natural_size_slots = ui_slots;
 
 const FallbackKey = struct { cp: u21, emoji: bool };
 
@@ -213,6 +238,7 @@ pub const FontAtlas = struct {
     glyphs: GlyphMap,
     clusters: std.AutoHashMapUnmanaged(ClusterKey, ClusterGlyphs) = .empty,
     fallback: Fallback,
+    ui_faces: [std.enums.values(UiFont).len]UiFace,
     char_size: c_long,
     dpi: u16,
 
@@ -240,6 +266,14 @@ pub const FontAtlas = struct {
         const hb_font = c.hb_ft_font_create_referenced(face) orelse return error.HarfBuzzFontFailed;
         errdefer c.hb_font_destroy(hb_font);
 
+        var ui_faces: [std.enums.values(UiFont).len]UiFace = undefined;
+        var opened: usize = 0;
+        errdefer for (ui_faces[0..opened]) |ui| closeUiFace(ui);
+        for (&ui_faces, std.enums.values(UiFont)) |*ui, font| {
+            ui.* = try openUiFace(library, path_z, font, cfg);
+            opened += 1;
+        }
+
         return .{
             .allocator = allocator,
             .library = library,
@@ -251,6 +285,7 @@ pub const FontAtlas = struct {
             .atlas_height = size,
             .glyphs = GlyphMap.init(allocator),
             .fallback = .{ .by_codepoint = .init(allocator) },
+            .ui_faces = ui_faces,
             .char_size = @as(c_long, cfg.size_pt) * 64,
             .dpi = cfg.dpi,
         };
@@ -268,6 +303,7 @@ pub const FontAtlas = struct {
         if (self.fallback.text_fonts) |set| c.FcFontSetDestroy(set);
         if (self.fallback.emoji_fonts) |set| c.FcFontSetDestroy(set);
         if (self.fallback.config) |config| c.FcConfigDestroy(config);
+        for (self.ui_faces) |ui| closeUiFace(ui);
         c.hb_font_destroy(self.hb_font);
         _ = c.FT_Done_Face(self.face);
         _ = c.FT_Done_FreeType(self.library);
@@ -472,8 +508,8 @@ pub const FontAtlas = struct {
     }
 
     fn rasterize(self: *FontAtlas, slot_id: u16, face: c.FT_Face, glyph_index: u32, bold: bool, cells: u8) !types.AtlasGlyph {
-        const is_main = slot_id == main_slot;
-        // The main font keeps its natural size, so its glyphs do not depend on `cells`.
+        const is_main = slot_id >= natural_size_slots;
+        // The main and interface fonts keep their natural size, so its glyphs do not depend on `cells`.
         const span: u64 = if (is_main) 0 else cells;
         const key = (span << 56) | (@as(u64, slot_id) << 34) | (@as(u64, glyph_index) << 1) | @intFromBool(bold);
         if (self.glyphs.get(key)) |glyph| return glyph;
@@ -554,6 +590,149 @@ pub const FontAtlas = struct {
         self.dirty = true;
         try self.glyphs.put(key, glyph);
         return glyph;
+    }
+
+    /// Pixel size of an interface font: 15 px next to the default 12 pt terminal text.
+    fn uiPixels(font: UiFont, cfg: FontConfig) c_long {
+        const terminal_px = @as(c_long, cfg.size_pt) * cfg.dpi;
+        return @max(8, @divTrunc(terminal_px * @as(c_long, if (font == .small) 81 else 94) + 3600, 7200));
+    }
+
+    fn openUiFace(library: c.FT_Library, terminal_font: [:0]const u8, font: UiFont, cfg: FontConfig) !UiFace {
+        var face: c.FT_Face = undefined;
+        if (!openSystemSans(library, font == .strong, &face)) {
+            if (c.FT_New_Face(library, terminal_font.ptr, 0, &face) != 0) return error.FontFaceLoadFailed;
+        }
+        errdefer _ = c.FT_Done_Face(face);
+        if (c.FT_Set_Char_Size(face, 0, uiPixels(font, cfg) * 64, 72, 72) != 0) return error.FontSizeFailed;
+        return .{ .face = face, .hb_font = c.hb_ft_font_create_referenced(face) orelse return error.HarfBuzzFontFailed };
+    }
+
+    fn openSystemSans(library: c.FT_Library, strong: bool, face: *c.FT_Face) bool {
+        const config = c.FcInitLoadConfigAndFonts() orelse return false;
+        defer c.FcConfigDestroy(config);
+        for (ui_families) |family| {
+            const pattern = c.FcPatternCreate() orelse return false;
+            defer c.FcPatternDestroy(pattern);
+            _ = c.FcPatternAddString(pattern, c.FC_FAMILY, family.ptr);
+            _ = c.FcPatternAddInteger(pattern, c.FC_WEIGHT, if (strong) c.FC_WEIGHT_DEMIBOLD else c.FC_WEIGHT_REGULAR);
+            // A named instance of a variable font can be opened by index alone.
+            _ = c.FcPatternAddBool(pattern, c.FC_VARIABLE, c.FcFalse);
+            _ = c.FcConfigSubstitute(config, pattern, c.FcMatchPattern);
+            c.FcDefaultSubstitute(pattern);
+            var result: c.FcResult = c.FcResultMatch;
+            const matched = c.FcFontMatch(config, pattern, &result) orelse continue;
+            defer c.FcPatternDestroy(matched);
+            var name: [*c]c.FcChar8 = null;
+            var path: [*c]c.FcChar8 = null;
+            var index: c_int = 0;
+            if (c.FcPatternGetString(matched, c.FC_FAMILY, 0, &name) != c.FcResultMatch) continue;
+            if (c.FcPatternGetString(matched, c.FC_FILE, 0, &path) != c.FcResultMatch) continue;
+            _ = c.FcPatternGetInteger(matched, c.FC_INDEX, 0, &index);
+            const is_last = family.ptr == ui_families[ui_families.len - 1].ptr;
+            if (!is_last and !std.ascii.eqlIgnoreCase(std.mem.span(name), family)) continue;
+            if (c.FT_New_Face(library, path, index, face) == 0) return true;
+        }
+        return false;
+    }
+
+    fn closeUiFace(ui: UiFace) void {
+        c.hb_font_destroy(ui.hb_font);
+        _ = c.FT_Done_Face(ui.face);
+    }
+
+    pub fn uiLine(self: *const FontAtlas, font: UiFont) UiLine {
+        const metrics = self.ui_faces[@intFromEnum(font)].face.*.size.*.metrics;
+        return .{ .height = @intCast(@divTrunc(metrics.height + 63, 64)), .ascent = @intCast(@divTrunc(metrics.ascender + 32, 64)) };
+    }
+
+    pub fn icon(self: *FontAtlas, kind: icons.Kind, phase: u8, size: u16) !types.AtlasGlyph {
+        const id = (@as(u64, size & 0xFFF) << 16) | (@as(u64, phase) << 8) | @intFromEnum(kind);
+        const key = (@as(u64, icon_slot) << 34) | (id << 1);
+        if (self.glyphs.get(key)) |glyph| return glyph;
+        const rect = try self.allocGlyphRect(size, size);
+        for (0..size) |row| for (0..size) |col| {
+            const at = ((@as(usize, rect.y) + row) * self.atlas_width + rect.x + col) * bytes_per_pixel;
+            self.pixels[at..][0..bytes_per_pixel].* = @splat(icons.coverage(kind, phase, size, @intCast(col), @intCast(row)));
+        };
+        self.dirty = true;
+        const glyph = types.AtlasGlyph{ .atlas_x = rect.x, .atlas_y = rect.y, .width = size, .height = size, .bearing_x = 0, .bearing_y = 0, .advance_px = size };
+        try self.glyphs.put(key, glyph);
+        return glyph;
+    }
+
+    /// Lays out `text`, ending it in an ellipsis when it is wider than `max_width`.
+    pub fn uiRun(self: *FontAtlas, allocator: std.mem.Allocator, font: UiFont, text: []const u8, max_width: i32) !UiRun {
+        var placed: std.ArrayList(PlacedGlyph) = .empty;
+        errdefer placed.deinit(allocator);
+        const width = try self.appendUi(allocator, font, text, &placed, 0);
+        if (width <= max_width) return .{ .glyphs = try placed.toOwnedSlice(allocator), .width = width };
+
+        const full = placed.items.len;
+        const dots = try self.appendUi(allocator, font, "…", &placed, 0);
+        var keep: usize = 0;
+        var end: i32 = 0;
+        for (placed.items[0..full]) |item| {
+            const right = item.dx + @as(i32, item.glyph.advance_px);
+            if (right + dots > max_width) break;
+            keep += 1;
+            // A space before the ellipsis looks like a missing word.
+            if (item.glyph.width > 0) end = right;
+        }
+        if (dots > max_width) {
+            placed.clearRetainingCapacity();
+            return .{ .glyphs = try placed.toOwnedSlice(allocator), .width = 0 };
+        }
+        for (placed.items[full..], keep..) |item, to| {
+            placed.items[to] = item;
+            placed.items[to].dx += end;
+        }
+        placed.shrinkRetainingCapacity(keep + placed.items.len - full);
+        return .{ .glyphs = try placed.toOwnedSlice(allocator), .width = end + dots };
+    }
+
+    fn appendUi(self: *FontAtlas, allocator: std.mem.Allocator, font: UiFont, text: []const u8, out: *std.ArrayList(PlacedGlyph), start: i32) !i32 {
+        const ui = self.ui_faces[@intFromEnum(font)];
+        const buffer = c.hb_buffer_create() orelse return error.HarfBuzzBufferFailed;
+        defer c.hb_buffer_destroy(buffer);
+        c.hb_buffer_add_utf8(buffer, text.ptr, @intCast(text.len), 0, @intCast(text.len));
+        c.hb_buffer_guess_segment_properties(buffer);
+        c.hb_shape(ui.hb_font, buffer, null, 0);
+        var count: c_uint = 0;
+        const infos = c.hb_buffer_get_glyph_infos(buffer, &count);
+        const positions = c.hb_buffer_get_glyph_positions(buffer, &count);
+        const slot: u16 = @intCast(ui_slots + @intFromEnum(font));
+        var pen: i32 = start * 64;
+        for (0..count) |n| {
+            if (infos[n].codepoint == 0) {
+                // Emoji and scripts this font lacks come from the terminal's fallback fonts.
+                const at = infos[n].cluster;
+                const len = std.unicode.utf8ByteSequenceLength(text[at]) catch continue;
+                if (at + len > text.len) continue;
+                const cp = std.unicode.utf8Decode(text[at..][0..len]) catch continue;
+                const cells = unicode.charWidth(cp);
+                if (cells == 0) continue;
+                var glyph = self.getOrRasterizeCell(cp, false, cells) catch |err| switch (err) {
+                    error.OutOfMemory, error.AtlasFull => return err,
+                    else => continue,
+                };
+                glyph.advance_px = self.cellMetrics().width_px * @as(u16, cells);
+                try out.append(allocator, .{ .glyph = glyph, .dx = @divFloor(pen + 32, 64) });
+                pen += @as(i32, glyph.advance_px) * 64;
+                continue;
+            }
+            const glyph = self.rasterize(slot, ui.face, infos[n].codepoint, false, 1) catch |err| switch (err) {
+                error.OutOfMemory, error.AtlasFull => return err,
+                else => continue,
+            };
+            try out.append(allocator, .{
+                .glyph = glyph,
+                .dx = @divFloor(pen + positions[n].x_offset + 32, 64),
+                .dy = -@divFloor(positions[n].y_offset + 32, 64),
+            });
+            pen += positions[n].x_advance;
+        }
+        return @divFloor(pen + 63, 64);
     }
 
     fn allocGlyphRect(self: *FontAtlas, width: u16, height: u16) !struct { x: u16, y: u16 } {
@@ -765,4 +944,29 @@ test "clusters become one color emoji, and accents keep their letter" {
     const accented = try atlas.getOrRasterizeCluster(&.{ 'e', 0x301 }, false, 1);
     const letter = try atlas.getOrRasterizeCell('e', false, 1);
     try std.testing.expect(accented.len > 1 or !std.meta.eql(letter, accented[0].glyph));
+}
+
+test "interface text is proportional, fits its width and keeps accents" {
+    const allocator = std.testing.allocator;
+    var atlas = try FontAtlas.init(allocator, .{});
+    defer atlas.deinit();
+    const narrow = try atlas.uiRun(allocator, .body, "iiii", 500);
+    defer narrow.deinit(allocator);
+    const wide = try atlas.uiRun(allocator, .body, "MMMM", 500);
+    defer wide.deinit(allocator);
+    try std.testing.expect(narrow.width < wide.width);
+
+    const text = "Sesión de prueba con un título muy largo 🚀";
+    const whole = try atlas.uiRun(allocator, .strong, text, 2000);
+    defer whole.deinit(allocator);
+    try std.testing.expectEqual(try std.unicode.utf8CountCodepoints(text), whole.glyphs.len);
+    for ([_]i32{ 0, 5, 40, 120, whole.width - 1 }) |max| {
+        const cut = try atlas.uiRun(allocator, .strong, text, max);
+        defer cut.deinit(allocator);
+        try std.testing.expect(cut.width <= max);
+        try std.testing.expect(cut.glyphs.len <= whole.glyphs.len);
+    }
+    const spin = try atlas.icon(.spinner, 0, 12);
+    try std.testing.expectEqual(spin, try atlas.icon(.spinner, 0, 12));
+    try std.testing.expect(!std.meta.eql(spin, try atlas.icon(.spinner, 3, 12)));
 }
