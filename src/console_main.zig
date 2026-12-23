@@ -26,6 +26,7 @@ const ui_sidebar = @import("ui/sidebar.zig");
 const ui_strings = @import("ui/strings.zig");
 const ui_icons = @import("ui/icons.zig");
 const folder_dialog = @import("ui/folder_dialog.zig");
+const ui_dash = @import("ui/dash.zig");
 
 const usage_folder = "izhyll-console: not a folder: ";
 
@@ -102,6 +103,8 @@ const RuntimeUi = struct {
     menu_folder_len: usize = 0,
     dialog: folder_dialog.FolderDialog = .{},
     folder_use: FolderUse = .menu,
+    claude_dash: ui_dash.Reader = .{ .program = "claude-dash" },
+    agy_dash: ui_dash.Reader = .{ .program = "agy-dash" },
 
     tab_position: ui_chrome.TabPosition = .sidebar_left,
     sidebar_width_px: u16 = ui_config.default_sidebar_width_px,
@@ -125,6 +128,16 @@ const RuntimeUi = struct {
 
     fn menuFolder(self: *const RuntimeUi) []const u8 {
         return self.menu_folder_buf[0..self.menu_folder_len];
+    }
+
+    /// What its dash knows about the agent of a pane.
+    fn dashInfo(self: *const RuntimeUi, running: *const term_watcher.PaneTelemetry) ?*const ui_dash.Info {
+        const pid = running.processes.agent_pid;
+        return switch (running.processes.provider) {
+            .claude => self.claude_dash.byPid(pid),
+            .agy => self.agy_dash.byPid(pid),
+            .codex, .terminal => null,
+        };
     }
 
     fn askFolder(self: *RuntimeUi, from: []const u8, use: FolderUse) void {
@@ -448,12 +461,14 @@ fn placeName(folder: []const u8, text: *const ui_strings.Strings) []const u8 {
     return if (name.len > 0) name else "/";
 }
 
-fn paneTitle(pane: *const term_session.PaneRuntime, raw_title: []const u8, text: *const ui_strings.Strings) []const u8 {
+fn paneTitle(pane: *const term_session.PaneRuntime, raw_title: []const u8, ui: *const RuntimeUi) []const u8 {
+    const text = ui.text;
     const running = &pane.telemetry.processes;
     if (running.provider == .terminal) {
         // Whatever title an agent left behind no longer applies.
         return if (pane.telemetry.turn != .idle and running.program().len > 0) running.program() else text.terminal;
     }
+    if (ui.dashInfo(&pane.telemetry)) |info| if (info.name()) |name| return name;
     const title = ui_sidebar.cleanTitle(raw_title);
     for ([_][]const u8{ "", "Terminal", "IZhyll", "Claude Code", @tagName(running.provider) }) |generic| {
         if (std.ascii.eqlIgnoreCase(title, generic)) return text.new_session;
@@ -481,12 +496,26 @@ fn collectSessions(arena: std.mem.Allocator, mgr: *term_session.SessionManager, 
                 .working => .working,
                 .waiting => .waiting,
             },
-            .title = paneTitle(pane, meta.title, ui.text),
+            .title = paneTitle(pane, meta.title, ui),
+            .context_pct = if (ui.dashInfo(seen)) |info| info.contextPercent() else null,
             .subtitle = try ui_sidebar.subtitle(arena, provider, place, ws.pane_count, ui.text),
             .waiting_ms = if (seen.turn == .waiting) ui.now_ms - seen.turn_since_ms else null,
             .read_only = meta.security.mode == .readonly,
             .active = ws.active,
             .has_alert = ws.has_alert,
+        });
+    }
+    for ([_]struct { ui_sidebar.Provider, *const ui_dash.Reader }{ .{ .claude, &ui.claude_dash }, .{ .agy, &ui.agy_dash } }) |entry| {
+        for (entry[1].sessions) |*info| if (info.isAsleep()) try sessions.append(arena, .{
+            .id = 0,
+            .provider = entry[0],
+            .turn = .asleep,
+            .title = info.name() orelse info.session_id,
+            .subtitle = try ui_sidebar.subtitle(arena, entry[0], placeName(info.cwd, ui.text), 1, ui.text),
+            .context_pct = info.contextPercent(),
+            .read_only = false,
+            .active = false,
+            .has_alert = false,
         });
     }
     return sessions.items;
@@ -1122,7 +1151,7 @@ fn buildFrameBatch(
         });
         if (fpane) |pane| if (fmeta) |meta| {
             try ui_sidebar.emitDetail(&scene, layout.detail_rect, .{
-                .title = paneTitle(pane, meta.title, ui.text),
+                .title = paneTitle(pane, meta.title, ui),
                 .path = path,
                 .git_branch = status.git_branch,
                 .memory_mib = status.rss_mib,
@@ -1219,6 +1248,8 @@ pub fn main(init: std.process.Init) !void {
 
     var ui = RuntimeUi{};
     defer ui.dialog.deinit();
+    defer ui.claude_dash.deinit();
+    defer ui.agy_dash.deinit();
     ui.text = ui_strings.forLocale(for ([_][*:0]const u8{ "LC_ALL", "LC_MESSAGES", "LANG" }) |name| {
         const value = std.mem.span(std.c.getenv(name) orelse continue);
         if (value.len > 0) break value;
@@ -1314,6 +1345,18 @@ pub fn main(init: std.process.Init) !void {
             };
             if (now_ms - last_frame_ms >= period) needs_redraw = true;
         };
+
+        if (ui.hasSidebar() and cli.smoke_frames == null) {
+            var claude_open = false;
+            var agy_open = false;
+            for (mgr.panes.items) |*pane| switch (pane.telemetry.processes.provider) {
+                .claude => claude_open = true,
+                .agy => agy_open = true,
+                .codex, .terminal => {},
+            };
+            if (ui.claude_dash.poll(now_ms, claude_open)) needs_redraw = true;
+            if (ui.agy_dash.poll(now_ms, agy_open)) needs_redraw = true;
+        }
 
         switch (ui.dialog.poll()) {
             .pending => {},
@@ -1729,4 +1772,6 @@ test {
     _ = ui_palette;
     _ = ui_hud;
     _ = ui_sidebar;
+    _ = ui_dash;
+    _ = @import("capture.zig");
 }

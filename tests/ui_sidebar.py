@@ -39,8 +39,23 @@ class ConsoleSidebar(unittest.TestCase):
         # A stand-in agent: the kernel names a script after its file.
         for name in ("claude", "agy"):
             agent = self.home / "bin" / name
-            agent.write_text('#!/bin/sh\npwd > started\necho "${0##*/}" > agent\necho no > ../outside\nstty -icanon -echo\nread -r line\n')
+            agent.write_text('#!/bin/sh\npwd > started\necho "${0##*/}" > agent\necho $$ > "${0##*/}-dash.pid"\necho no > ../outside\nstty -icanon -echo\nread -r line\n')
             agent.chmod(0o755)
+        # Stand-in dashes: they know the agent by its process, as the real ones do.
+        for name in ("claude-dash", "agy-dash"):
+            dash = self.home / "bin" / name
+            dash.write_text(f"""#!/bin/sh
+[ "$*" = "status --json" ] || exit 9
+echo asked >> "$HOME/{name}.asked"
+pid=$(cat "$HOME/My project/{name}.pid" 2>/dev/null || echo null)
+cat <<END
+{{"sessions": [
+ {{"session_id": "s1", "state": "IDLE", "title": "Named by {name}", "cwd": "/p", "pid": $pid, "ctx_pct": 84.6}},
+ {{"session_id": "s2", "state": "HIBERNATED", "title": "Slept in {name}", "cwd": "/srv/zurl", "pid": null, "ctx_pct": 12.0}},
+ {{"session_id": "s3", "state": "SAVED", "title": "Old", "cwd": "/p", "pid": null}}]}}
+END
+""")
+            dash.chmod(0o755)
         read_fd, write_fd = os.pipe()
         xvfb = subprocess.Popen(
             ["Xvfb", "-displayfd", str(write_fd), "-screen", "0", "1280x760x24", "-nolisten", "tcp"],
@@ -113,7 +128,14 @@ class ConsoleSidebar(unittest.TestCase):
         self.click(MENU_CLAUDE)
         self.assertEqual(self.wait_text(self.project / "started"), str(self.project))
         self.assertFalse((self.home / "outside").exists(), "the session wrote outside its folder")
-        time.sleep(2)
+        asked = self.home / "claude-dash.asked"
+        for _ in range(60):
+            if asked.exists() and len(asked.read_text().splitlines()) >= 2:
+                break
+            time.sleep(0.1)
+        else:
+            self.fail("the console did not ask claude-dash about the new agent")
+        time.sleep(0.6)
         self.shot("claude-waiting")
         # From the agent's session, the menu offers the agent's folder. A plain terminal is read only.
         self.click(PLUS)

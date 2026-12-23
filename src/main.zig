@@ -150,6 +150,8 @@ test {
     _ = @import("ui/strings.zig");
     _ = @import("ui/icons.zig");
     _ = @import("ui/folder_dialog.zig");
+    _ = @import("capture.zig");
+    _ = @import("ui/dash.zig");
     _ = @import("ui/palette.zig");
     _ = @import("ui/agent_hud.zig");
 }

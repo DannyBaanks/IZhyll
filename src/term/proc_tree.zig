@@ -13,6 +13,8 @@ const max_comm = 15;
 pub const Sample = struct {
     /// The agent closest to the shell; one started by another agent does not count.
     provider: Provider = .terminal,
+    /// Its process, or 0 without an agent.
+    agent_pid: i32 = 0,
     /// Proportional set size of the whole tree, so shared pages count once. Null when not measured.
     memory_kib: ?u64 = null,
     program_buf: [max_comm]u8 = undefined,
@@ -47,7 +49,10 @@ pub fn sample(shell: i32, with_memory: bool) Sample {
         for (pids[first_child..count]) |pid| {
             var buf: [32]u8 = undefined;
             const comm = readComm(pid, &buf);
-            if (out.provider == .terminal) out.provider = providerOf(comm);
+            if (out.provider == .terminal) {
+                out.provider = providerOf(comm);
+                if (out.provider != .terminal) out.agent_pid = pid;
+            }
             if (next == 0) {
                 out.program_len = @intCast(@min(comm.len, max_comm));
                 @memcpy(out.program_buf[0..out.program_len], comm[0..out.program_len]);

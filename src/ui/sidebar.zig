@@ -9,7 +9,9 @@ const icons = @import("icons.zig");
 const strings = @import("strings.zig");
 
 pub const Provider = enum { terminal, claude, codex, agy };
-pub const Turn = enum { idle, working, waiting };
+/// `asleep`: hibernated by its dash, with no process and no workspace.
+pub const Turn = enum { idle, working, waiting, asleep };
+const group_order = [_]Turn{ .waiting, .working, .idle, .asleep };
 pub const Font = types.UiFont;
 
 pub const Session = struct {
@@ -20,6 +22,8 @@ pub const Session = struct {
     subtitle: []const u8,
     /// How long it has been waiting; null when it is not.
     waiting_ms: ?i64 = null,
+    /// How full the agent's context is; null when unknown.
+    context_pct: ?u8 = null,
     read_only: bool,
     active: bool,
     has_alert: bool,
@@ -200,7 +204,7 @@ fn turnColor(turn: Turn, theme: *const types.ThemeColors) types.Rgba {
     return switch (turn) {
         .waiting => theme.warn_amber,
         .working => theme.ansi[4],
-        .idle => theme.fg.withAlpha(175),
+        .idle, .asleep => theme.fg.withAlpha(175),
     };
 }
 
@@ -257,14 +261,14 @@ pub fn emitSidebar(scene: *Scene, area: types.RectPx, sessions: []const Session,
 
     // Total height first, to know how far the list can scroll.
     var total: i32 = pad;
-    for ([_]Turn{ .waiting, .working, .idle }) |turn| {
+    for (group_order) |turn| {
         const count = countTurn(sessions, turn);
         if (count > 0) total += heading_h + row_h * count + group_gap;
     }
     const scroll = std.math.clamp(options.scroll, 0, @max(0, total - list.h));
 
     var y = list.y - scroll;
-    for ([_]Turn{ .waiting, .working, .idle }) |turn| {
+    for (group_order) |turn| {
         const count = countTurn(sessions, turn);
         if (count == 0) continue;
         const color = turnColor(turn, theme);
@@ -275,6 +279,7 @@ pub fn emitSidebar(scene: *Scene, area: types.RectPx, sessions: []const Session,
                 .waiting => scene.text.waiting,
                 .working => scene.text.working,
                 .idle => scene.text.terminals,
+                .asleep => scene.text.asleep,
             };
             var number_buf: [12]u8 = undefined;
             const number = std.fmt.bufPrint(&number_buf, "{d}", .{count}) catch "";
@@ -333,6 +338,9 @@ fn emitSidebarHead(scene: *Scene, area: types.RectPx, size: i32, options: Sideba
     }
 }
 
+/// From here on the agent is close to compacting.
+const context_warn_pct = 80;
+
 fn emitRow(scene: *Scene, row: types.RectPx, session: Session, compact: bool) !void {
     const m = scene.metrics;
     const theme = scene.theme;
@@ -342,7 +350,8 @@ fn emitRow(scene: *Scene, row: types.RectPx, session: Session, compact: bool) !v
     } else if (session.active) {
         try scene.fill(row, theme.fg.withAlpha(34), radius);
     }
-    try scene.button(row, .{ .session = session.id }, radius);
+    const asleep = session.turn == .asleep;
+    if (!asleep) try scene.button(row, .{ .session = session.id }, radius);
 
     const tile_size = m.px(36);
     const tile = types.RectPx{
@@ -352,12 +361,14 @@ fn emitRow(scene: *Scene, row: types.RectPx, session: Session, compact: bool) !v
         .h = tile_size,
     };
     const look = providerTile(session.provider, theme);
-    try scene.fill(tile, look.back, m.px(10));
+    try scene.fill(tile, if (asleep) look.back.withAlpha(90) else look.back, m.px(10));
     try scene.sprite(tile, m.px(20), providerIcon(session.provider), look.ink);
     try emitBadge(scene, tile, session);
     if (compact) return;
 
+    // Each line ends where its own marks begin.
     var right = row.x + row.w - m.px(12);
+    var low_right = right;
     const text_top = row.y + @divTrunc(row.h - m.body_h - m.small_h, 2);
     const x = tile.x + tile.w + m.px(12);
     var wait_buf: [24]u8 = undefined;
@@ -365,15 +376,24 @@ fn emitRow(scene: *Scene, row: types.RectPx, session: Session, compact: bool) !v
         const wait = waitText(&wait_buf, elapsed, scene.text);
         const w = scene.measure.width(.small, wait);
         try scene.label(right - w, text_top + @divTrunc(m.body_h - m.small_h, 2), w, .small, theme.warn_amber, wait);
-        if (session.read_only) try emitLock(scene, right, text_top + m.body_h);
         right -= w + m.px(8);
-    } else if (session.read_only) {
-        try emitLock(scene, right, row.y + @divTrunc(row.h - m.small_h, 2));
-        right -= m.px(13 + 8);
     }
-    const title_color = if (session.has_alert) theme.alert_red else theme.fg;
+    if (session.context_pct) |pct| {
+        const context = try std.fmt.allocPrint(scene.arena, "{d} %", .{pct});
+        const w = scene.measure.width(.small, context);
+        const color = if (pct >= context_warn_pct) theme.warn_amber else scene.muted();
+        try scene.label(low_right - w, text_top + m.body_h, w, .small, color, context);
+        low_right -= w + m.px(8);
+    }
+    if (session.read_only) {
+        const alone = session.waiting_ms == null and session.context_pct == null;
+        try emitLock(scene, low_right, if (alone) row.y + @divTrunc(row.h - m.small_h, 2) else text_top + m.body_h);
+        low_right -= m.px(13 + 8);
+        if (alone) right = low_right;
+    }
+    const title_color = if (session.has_alert) theme.alert_red else if (asleep) scene.muted() else theme.fg;
     try scene.label(x, text_top, right - x, .strong, title_color, session.title);
-    try scene.label(x, text_top + m.body_h, right - x, .small, scene.muted(), session.subtitle);
+    try scene.label(x, text_top + m.body_h, low_right - x, .small, scene.muted(), session.subtitle);
 }
 
 fn emitLock(scene: *Scene, right: i32, top: i32) !void {
@@ -636,6 +656,20 @@ test "sessions are grouped by turn, empty groups are hidden and clicks land on t
     const empty = hit(frame.scene.zones.items, 100, 690).?;
     try std.testing.expectEqual(Target.surface, frame.scene.zones.items[empty].target);
     try std.testing.expectEqual(@as(?usize, null), hit(frame.scene.zones.items, 400, 100));
+}
+
+test "context is shown, and a sleeping session is listed last without a click" {
+    var frame: TestFrame = undefined;
+    frame.start();
+    defer frame.deinit();
+    var busy = testSession(1, .waiting, "despierta");
+    busy.context_pct = 16;
+    const sessions = [_]Session{ testSession(0, .asleep, "zurl"), busy, testSession(2, .idle, "shell") };
+    _ = try emitSidebar(&frame.scene, test_area, &sessions, test_options);
+    try std.testing.expectEqual(frame.textY("lugar"), frame.textY("16 %"));
+    try std.testing.expect(frame.textY("shell").? < frame.textY("Dormidas").?);
+    try std.testing.expect(frame.textY("Dormidas").? < frame.textY("zurl").?);
+    try std.testing.expectEqual(@as(?types.RectPx, null), frame.sessionAt(0));
 }
 
 test "a long list scrolls to its end and never draws over the head" {
