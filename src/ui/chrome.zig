@@ -1,4 +1,5 @@
-//! Customizable Zero-Top-Tabs chrome layout, click hit-testing, and GPU quad/text emitter (M4).
+//! Window layout, and the bottom rail; the side modes are drawn by `sidebar.zig`.
+//! Zero-Top-Tabs chrome layout, click hit-testing, and GPU quad/text emitter (M4).
 //! Pure Zig 0.16 — zero C/SDL/OpenGL/FreeType dependencies.
 
 const std = @import("std");
@@ -58,6 +59,8 @@ pub fn freeTexts(allocator: std.mem.Allocator, list: *std.ArrayList(ChromeText))
 pub const ChromeLayout = struct {
     tab_position: TabPosition,
     sidebar_rect: types.RectPx,
+    /// Detail bar above the terminal, only next to a sidebar.
+    detail_rect: types.RectPx,
     bottom_tabs_rect: types.RectPx,
     status_bar_rect: types.RectPx,
     hud_rect: types.RectPx,
@@ -85,7 +88,6 @@ const min_content_w: i32 = 64;
 const min_content_h: i32 = 32;
 const btn_gap: i32 = 4;
 const pad_x: i32 = 6;
-const row_gap: i32 = 2;
 const chip_gap: i32 = 4;
 
 fn cellW(metrics: types.CellMetrics) i32 {
@@ -96,16 +98,8 @@ fn cellH(metrics: types.CellMetrics) i32 {
     return @max(1, @as(i32, metrics.height_px));
 }
 
-fn sidebarHeaderHeight(metrics: types.CellMetrics) i32 {
+fn hudHeaderHeight(metrics: types.CellMetrics) i32 {
     return cellH(metrics) + 10;
-}
-
-fn sidebarFooterHeight(metrics: types.CellMetrics) i32 {
-    return cellH(metrics) + 10;
-}
-
-fn sidebarRowHeight(metrics: types.CellMetrics) i32 {
-    return cellH(metrics) * 2 + 6;
 }
 
 fn statusBarHeight(metrics: types.CellMetrics) i32 {
@@ -160,13 +154,15 @@ fn placeRightStatusButtons(
     layout.undo_btn = placeRightBtn(&cursor_x, min_x, btn_y, btn_h, undo_w, btn_gap);
 }
 
-/// Computes the exact non-overlapping chrome layout with ZERO top tabs (`content_rect.y == 0` in all modes).
+/// Computes the non-overlapping regions of the window. A sidebar comes with a detail bar
+/// `detail_height_px` tall over the terminal; the bottom rail, with a status bar below.
 pub fn computeLayout(
     win_w: i32,
     win_h: i32,
     tab_pos: TabPosition,
     sidebar_width_px: u16,
-    status_bar_bottom: bool,
+    detail_bar: bool,
+    detail_height_px: i32,
     hud_open: bool,
     hud_width_px: u16,
     metrics: types.CellMetrics,
@@ -178,6 +174,7 @@ pub fn computeLayout(
     var layout = ChromeLayout{
         .tab_position = tab_pos,
         .sidebar_rect = empty_rect,
+        .detail_rect = empty_rect,
         .bottom_tabs_rect = empty_rect,
         .status_bar_rect = empty_rect,
         .hud_rect = empty_rect,
@@ -197,7 +194,7 @@ pub fn computeLayout(
     const avail_h_chrome = if (safe_h >= min_content_h) safe_h - min_content_h else 0;
 
     // Optional bottom status bar.
-    const sb_bar_h: i32 = if (status_bar_bottom)
+    const sb_bar_h: i32 = if (detail_bar and tab_pos == .bottom)
         @min(statusBarHeight(metrics), avail_h_chrome)
     else
         0;
@@ -222,17 +219,21 @@ pub fn computeLayout(
             else
                 0;
             const content_w = @max(0, safe_w - side_w - hud_w);
+            // Half a bar is useless, so it appears whole or not at all.
+            const detail_h = if (detail_bar and avail_h_chrome >= detail_height_px) detail_height_px else 0;
+            const content_x = if (tab_pos == .sidebar_left) side_w else 0;
+            layout.detail_rect = .{ .x = content_x, .y = 0, .w = content_w, .h = detail_h };
 
             if (tab_pos == .sidebar_left) {
                 if (side_w > 0 and body_h > 0) {
                     layout.sidebar_rect = .{ .x = 0, .y = 0, .w = side_w, .h = body_h };
                 }
-                layout.content_rect = .{ .x = side_w, .y = 0, .w = content_w, .h = body_h };
+                layout.content_rect = .{ .x = content_x, .y = detail_h, .w = content_w, .h = body_h - detail_h };
                 if (hud_w > 0 and body_h > 0) {
                     layout.hud_rect = .{ .x = side_w + content_w, .y = 0, .w = hud_w, .h = body_h };
                 }
             } else {
-                layout.content_rect = .{ .x = 0, .y = 0, .w = content_w, .h = body_h };
+                layout.content_rect = .{ .x = content_x, .y = detail_h, .w = content_w, .h = body_h - detail_h };
                 if (hud_w > 0 and body_h > 0) {
                     layout.hud_rect = .{ .x = content_w, .y = 0, .w = hud_w, .h = body_h };
                 }
@@ -240,42 +241,6 @@ pub fn computeLayout(
                     layout.sidebar_rect = .{ .x = content_w + hud_w, .y = 0, .w = side_w, .h = body_h };
                 }
             }
-
-            // Place sidebar header (+ New) and footer (Cmd) buttons inside sidebar_rect.
-            if (hasArea(layout.sidebar_rect)) {
-                const header_h = @min(sidebarHeaderHeight(metrics), layout.sidebar_rect.h);
-                const btn_v_pad: i32 = if (header_h >= 20) 3 else 1;
-                const btn_h = @max(1, header_h - btn_v_pad * 2);
-                const new_w = @max(58, cw * 6 + 16);
-                var hdr_cursor = layout.sidebar_rect.x + layout.sidebar_rect.w - pad_x;
-                layout.new_ws_btn = placeRightBtn(
-                    &hdr_cursor,
-                    layout.sidebar_rect.x + pad_x,
-                    layout.sidebar_rect.y + btn_v_pad,
-                    btn_h,
-                    new_w,
-                    btn_gap,
-                );
-
-                const footer_h = sidebarFooterHeight(metrics);
-                if (layout.sidebar_rect.h >= header_h + footer_h) {
-                    const fy = layout.sidebar_rect.y + layout.sidebar_rect.h - footer_h;
-                    const f_pad: i32 = if (footer_h >= 20) 3 else 1;
-                    const fh = @max(1, footer_h - f_pad * 2);
-                    const fw = @max(0, layout.sidebar_rect.w - pad_x * 2);
-                    if (fw >= 24) {
-                        layout.palette_btn = .{
-                            .x = layout.sidebar_rect.x + pad_x,
-                            .y = fy + f_pad,
-                            .w = fw,
-                            .h = fh,
-                        };
-                    }
-                }
-            }
-
-            // Place status bar right-aligned buttons (HUD, Undo, Layout).
-            placeRightStatusButtons(&layout, layout.status_bar_rect, cw, false);
         },
         .bottom => {
             const bt_h = @min(bottomTabsHeight(metrics), rem_h_chrome);
@@ -321,25 +286,9 @@ pub fn computeLayout(
 }
 
 /// Returns the scrollable/clippable rect reserved exclusively for workspace items.
-fn workspaceListRect(layout: *const ChromeLayout, metrics: types.CellMetrics) types.RectPx {
+fn workspaceListRect(layout: *const ChromeLayout) types.RectPx {
     switch (layout.tab_position) {
-        .hidden => return empty_rect,
-        .sidebar_left, .sidebar_right => {
-            if (!hasArea(layout.sidebar_rect)) return empty_rect;
-            const header_h = @min(sidebarHeaderHeight(metrics), layout.sidebar_rect.h);
-            const top = layout.sidebar_rect.y + header_h + 2;
-            const footer_top = if (hasArea(layout.palette_btn))
-                layout.palette_btn.y - 4
-            else
-                layout.sidebar_rect.y + layout.sidebar_rect.h - 2;
-            if (footer_top <= top) return empty_rect;
-            return .{
-                .x = layout.sidebar_rect.x,
-                .y = top,
-                .w = layout.sidebar_rect.w,
-                .h = footer_top - top,
-            };
-        },
+        .hidden, .sidebar_left, .sidebar_right => return empty_rect,
         .bottom => {
             if (!hasArea(layout.bottom_tabs_rect)) return empty_rect;
             var right_limit = layout.bottom_tabs_rect.x + layout.bottom_tabs_rect.w - pad_x;
@@ -377,26 +326,11 @@ pub fn workspaceItemRect(
     metrics: types.CellMetrics,
 ) types.RectPx {
     if (index >= items.len) return empty_rect;
-    const list_rect = workspaceListRect(layout, metrics);
+    const list_rect = workspaceListRect(layout);
     if (!hasArea(list_rect)) return empty_rect;
 
     switch (layout.tab_position) {
-        .hidden => return empty_rect,
-        .sidebar_left, .sidebar_right => {
-            const row_h = sidebarRowHeight(metrics);
-            const y = list_rect.y + @as(i32, @intCast(index)) * (row_h + row_gap);
-            const list_bottom = list_rect.y + list_rect.h;
-            if (y >= list_bottom) return empty_rect;
-            const h = @min(row_h, list_bottom - y);
-            const w = list_rect.w - pad_x * 2;
-            if (w <= 0 or h <= 0) return empty_rect;
-            return .{
-                .x = list_rect.x + pad_x,
-                .y = y,
-                .w = w,
-                .h = h,
-            };
-        },
+        .hidden, .sidebar_left, .sidebar_right => return empty_rect,
         .bottom => {
             const v_pad: i32 = if (list_rect.h >= 20) 3 else 1;
             const h = @max(1, list_rect.h - v_pad * 2);
@@ -451,14 +385,6 @@ fn modeColor(mode_tag: []const u8, has_alert: bool, theme: *const types.ThemeCol
     if (std.mem.eql(u8, mode_tag, "SAFE")) return theme.warn_amber;
     if (std.mem.eql(u8, mode_tag, "DEV")) return theme.divider_focused;
     return theme.ansi[4];
-}
-
-fn activityColor(activity_tag: []const u8, has_alert: bool, theme: *const types.ThemeColors) types.Rgba {
-    if (has_alert or std.mem.eql(u8, activity_tag, "denied")) return theme.alert_red;
-    if (std.mem.eql(u8, activity_tag, "working")) return theme.ok_green;
-    if (std.mem.eql(u8, activity_tag, "waiting")) return theme.warn_amber;
-    if (std.mem.eql(u8, activity_tag, "exited")) return theme.fg.withAlpha(115);
-    return theme.fg.withAlpha(175);
 }
 
 fn appendText(
@@ -571,108 +497,7 @@ pub fn emitChrome(
     const subtle_bg = theme.fg.withAlpha(18);
     const active_bg = theme.fg.withAlpha(30);
 
-    // 1. Vertical Sidebar (.sidebar_left / .sidebar_right)
-    if (hasArea(layout.sidebar_rect)) {
-        const sb = layout.sidebar_rect;
-        try batch.pushSolid(allocator, sb, theme.sidebar_bg);
-
-        // 1px hairline separator facing content_rect.
-        const sep_x = if (layout.tab_position == .sidebar_left)
-            sb.x + sb.w - 1
-        else
-            sb.x;
-        try batch.pushSolid(allocator, .{ .x = sep_x, .y = sb.y, .w = 1, .h = sb.h }, theme.divider);
-
-        // Header title + bottom divider.
-        const hdr_h = @min(sidebarHeaderHeight(metrics), sb.h);
-        const hdr_text_y = sb.y + @divTrunc(@max(0, hdr_h - ch), 2);
-        const title_max_w = if (hasArea(layout.new_ws_btn))
-            @max(0, layout.new_ws_btn.x - (sb.x + pad_x) - 4)
-        else
-            @max(0, sb.w - pad_x * 2);
-        if (title_max_w >= cw * 3) {
-            try appendText(allocator, texts, sb.x + pad_x, hdr_text_y, title_max_w, "WORKSPACES", muted_fg, true);
-        }
-        if (hdr_h < sb.h) {
-            try batch.pushSolid(allocator, .{ .x = sb.x, .y = sb.y + hdr_h - 1, .w = sb.w, .h = 1 }, theme.divider);
-        }
-
-        // Workspace rows.
-        for (items, 0..) |item, i| {
-            const r = workspaceItemRect(layout, items, i, metrics);
-            if (!hasArea(r)) break;
-
-            if (item.has_alert) {
-                try batch.pushSolid(allocator, r, theme.alert_red.withAlpha(34));
-            } else if (item.active) {
-                try batch.pushSolid(allocator, r, active_bg);
-            } else {
-                try batch.pushSolid(allocator, r, theme.fg.withAlpha(8));
-            }
-
-            if (item.active or item.has_alert) {
-                const accent = if (item.has_alert) theme.alert_red else theme.divider_focused;
-                try batch.pushSolid(allocator, .{ .x = r.x, .y = r.y, .w = 3, .h = r.h }, accent);
-            }
-
-            const dot_color = modeColor(item.mode_tag, item.has_alert, theme);
-            const line1_y = if (r.h >= ch * 2) r.y + 3 else r.y + @divTrunc(@max(0, r.h - ch), 2);
-            const dot_cx = r.x + 10;
-            const dot_cy = line1_y + @divTrunc(ch, 2);
-            try emitStatusDot(allocator, batch, dot_cx, dot_cy, dot_color, item.has_alert, theme);
-
-            const count_w = cw * 3 + 4;
-            const name_x = r.x + 20;
-            const name_max_w = @max(0, (r.x + r.w - count_w - 6) - name_x);
-            const name_color = if (item.has_alert) theme.alert_red else if (item.active) theme.fg else theme.fg.withAlpha(220);
-            try appendText(allocator, texts, name_x, line1_y, name_max_w, item.name, name_color, item.active);
-
-            if (r.w >= count_w + 24) {
-                try appendFmtText(allocator, texts, r.x + r.w - count_w - 4, line1_y, count_w, "[{d}]", .{item.pane_count}, muted_fg, false);
-            }
-
-            if (r.h >= ch * 2) {
-                const line2_y = r.y + ch + 4;
-                const line2_w = @max(0, (r.x + r.w - 6) - name_x);
-                const meta_color = if (item.has_alert or item.denied_count > 0)
-                    theme.alert_red
-                else
-                    activityColor(item.activity_tag, false, theme);
-                if (item.denied_count > 0) {
-                    try appendFmtText(
-                        allocator,
-                        texts,
-                        name_x,
-                        line2_y,
-                        line2_w,
-                        "{s} {s} {d}M !{d}",
-                        .{ item.mode_tag, item.activity_tag, item.rss_mib, item.denied_count },
-                        meta_color,
-                        false,
-                    );
-                } else {
-                    try appendFmtText(
-                        allocator,
-                        texts,
-                        name_x,
-                        line2_y,
-                        line2_w,
-                        "{s} {s} {d}M",
-                        .{ item.mode_tag, item.activity_tag, item.rss_mib },
-                        meta_color,
-                        false,
-                    );
-                }
-            }
-        }
-
-        // Sidebar footer separator if palette button lives in sidebar.
-        if (hasArea(layout.palette_btn) and layout.palette_btn.y > sb.y) {
-            try batch.pushSolid(allocator, .{ .x = sb.x, .y = layout.palette_btn.y - 4, .w = sb.w, .h = 1 }, theme.divider);
-        }
-    }
-
-    // 2. Bottom Horizontal Workspace Rail (.bottom)
+    // 1. Bottom Horizontal Workspace Rail (.bottom)
     if (hasArea(layout.bottom_tabs_rect)) {
         const bt = layout.bottom_tabs_rect;
         try batch.pushSolid(allocator, bt, theme.sidebar_bg);
@@ -717,20 +542,20 @@ pub fn emitChrome(
         }
     }
 
-    // 3. HUD Drawer
+    // 2. HUD Drawer
     if (hasArea(layout.hud_rect)) {
         const hud = layout.hud_rect;
         try batch.pushSolid(allocator, hud, theme.sidebar_bg);
         const hud_sep_x = if (hud.x <= layout.content_rect.x) hud.x + hud.w - 1 else hud.x;
         try batch.pushSolid(allocator, .{ .x = hud_sep_x, .y = hud.y, .w = 1, .h = hud.h }, theme.divider);
-        const hdr_h = @min(sidebarHeaderHeight(metrics), hud.h);
+        const hdr_h = @min(hudHeaderHeight(metrics), hud.h);
         // The drawer (`agent_hud.zig`) draws its own title.
         if (hdr_h < hud.h) {
             try batch.pushSolid(allocator, .{ .x = hud.x, .y = hud.y + hdr_h - 1, .w = hud.w, .h = 1 }, theme.divider);
         }
     }
 
-    // 4. Bottom Status Rail
+    // 3. Bottom Status Rail
     if (hasArea(layout.status_bar_rect)) {
         const bar = layout.status_bar_rect;
         try batch.pushSolid(allocator, bar, theme.sidebar_bg);
@@ -775,7 +600,7 @@ pub fn emitChrome(
         }
     }
 
-    // 5. Action Buttons
+    // 4. Action Buttons
     const new_label = if (layout.new_ws_btn.w >= cw * 5 + 8) "+ New" else "+";
     try emitButton(allocator, batch, texts, layout.new_ws_btn, new_label, subtle_bg, theme.divider, theme.fg, metrics, true);
     try emitButton(allocator, batch, texts, layout.palette_btn, "Commands", subtle_bg, theme.divider, theme.fg, metrics, false);
@@ -871,7 +696,7 @@ fn sampleStatus(has_alert: bool, hud_open: bool, trash_count: u32) StatusBarInfo
     };
 }
 
-test "computeLayout keeps content_rect.y == 0 and avoids overlaps in all modes" {
+test "computeLayout avoids overlaps in all modes" {
     const metrics = testMetrics();
     const positions = [_]TabPosition{ .sidebar_left, .sidebar_right, .bottom, .hidden };
     const win_sizes = [_][2]i32{ .{ 1280, 800 }, .{ 240, 140 }, .{ 64, 32 } };
@@ -880,10 +705,13 @@ test "computeLayout keeps content_rect.y == 0 and avoids overlaps in all modes" 
         for (win_sizes) |sz| {
             const win_w = sz[0];
             const win_h = sz[1];
-            const layout = computeLayout(win_w, win_h, pos, 220, true, true, 260, metrics);
+            const layout = computeLayout(win_w, win_h, pos, 220, true, 52, true, 260, metrics);
 
-            // Zero top tabs guarantee in ALL modes.
-            try std.testing.expectEqual(@as(i32, 0), layout.content_rect.y);
+            // Only the detail bar may sit above the terminal.
+            try std.testing.expectEqual(layout.detail_rect.h, layout.content_rect.y);
+            try std.testing.expect(!rectsOverlap(layout.content_rect, layout.detail_rect));
+            try std.testing.expect(!rectsOverlap(layout.sidebar_rect, layout.detail_rect));
+            try std.testing.expect(!rectsOverlap(layout.hud_rect, layout.detail_rect));
 
             // Minimum content size guarantee whenever window >= 64x32.
             try std.testing.expect(layout.content_rect.w >= min_content_w);
@@ -909,6 +737,7 @@ test "computeLayout keeps content_rect.y == 0 and avoids overlaps in all modes" 
                         try std.testing.expectEqual(@as(i32, 0), layout.sidebar_rect.x);
                         try std.testing.expectEqual(@as(i32, 220), layout.sidebar_rect.w);
                         try std.testing.expectEqual(@as(i32, 220), layout.content_rect.x);
+                        try std.testing.expectEqual(@as(i32, 52), layout.content_rect.y);
                         try std.testing.expectEqual(@as(i32, 0), layout.bottom_tabs_rect.h);
                         try std.testing.expectEqual(@as(i32, 260), layout.hud_rect.w);
                         try std.testing.expectEqual(layout.content_rect.x + layout.content_rect.w, layout.hud_rect.x);
@@ -945,7 +774,7 @@ test "hidden zen mode uses full window and emitChrome emits 0 solids and 0 texts
     const items = sampleItems();
     const status = sampleStatus(true, false, 2);
 
-    const layout = computeLayout(1024, 640, .hidden, 200, true, false, 240, metrics);
+    const layout = computeLayout(1024, 640, .hidden, 200, true, 52, false, 240, metrics);
     try std.testing.expectEqual(types.RectPx{ .x = 0, .y = 0, .w = 1024, .h = 640 }, layout.content_rect);
     try std.testing.expectEqual(@as(i32, 0), layout.sidebar_rect.w);
     try std.testing.expectEqual(@as(i32, 0), layout.bottom_tabs_rect.h);
@@ -963,34 +792,11 @@ test "hidden zen mode uses full window and emitChrome emits 0 solids and 0 texts
     try std.testing.expectEqual(@as(usize, 0), texts.items.len);
 }
 
-test "hitTest identifies workspaces, action buttons, and content in sidebar and bottom modes" {
+test "hitTest identifies workspaces, action buttons, and content in the bottom rail" {
     const metrics = testMetrics();
     const items = sampleItems();
 
-    // 1. Vertical sidebar (.sidebar_left)
-    const sb_layout = computeLayout(1200, 720, .sidebar_left, 220, true, true, 240, metrics);
-    for (items, 0..) |item, i| {
-        const r = workspaceItemRect(&sb_layout, &items, i, metrics);
-        try std.testing.expect(hasArea(r));
-        const hit = hitTest(&sb_layout, &items, metrics, r.x + @divTrunc(r.w, 2), r.y + @divTrunc(r.h, 2));
-        try std.testing.expectEqual(HitTarget{ .workspace = item.id }, hit);
-    }
-
-    // Action buttons in sidebar mode.
-    try std.testing.expectEqual(HitTarget.new_workspace, hitTest(&sb_layout, &items, metrics, sb_layout.new_ws_btn.x + 2, sb_layout.new_ws_btn.y + 2));
-    try std.testing.expectEqual(HitTarget.open_palette, hitTest(&sb_layout, &items, metrics, sb_layout.palette_btn.x + 2, sb_layout.palette_btn.y + 2));
-    try std.testing.expectEqual(HitTarget.toggle_hud, hitTest(&sb_layout, &items, metrics, sb_layout.hud_btn.x + 2, sb_layout.hud_btn.y + 2));
-    try std.testing.expectEqual(HitTarget.undo_trash, hitTest(&sb_layout, &items, metrics, sb_layout.undo_btn.x + 2, sb_layout.undo_btn.y + 2));
-    try std.testing.expectEqual(HitTarget.cycle_layout, hitTest(&sb_layout, &items, metrics, sb_layout.layout_btn.x + 2, sb_layout.layout_btn.y + 2));
-
-    // Terminal content area.
-    try std.testing.expectEqual(
-        HitTarget.content,
-        hitTest(&sb_layout, &items, metrics, sb_layout.content_rect.x + 20, sb_layout.content_rect.y + 20),
-    );
-
-    // 2. Bottom rail (.bottom)
-    const bt_layout = computeLayout(1200, 720, .bottom, 220, true, false, 240, metrics);
+    const bt_layout = computeLayout(1200, 720, .bottom, 220, true, 52, false, 240, metrics);
     for (items, 0..) |item, i| {
         const r = workspaceItemRect(&bt_layout, &items, i, metrics);
         try std.testing.expect(hasArea(r));
@@ -1018,9 +824,9 @@ test "emitChrome emits solids, alert red indicator, and owned text runs cleanly 
     const items = sampleItems();
     const alert_norm = theme.alert_red.toNorm();
 
-    for ([_]TabPosition{ .sidebar_left, .bottom }) |pos| {
-        const layout = computeLayout(1280, 800, pos, 220, true, pos == .sidebar_left, 240, metrics);
-        const status = sampleStatus(true, pos == .sidebar_left, 2);
+    for ([_]bool{ false, true }) |hud_open| {
+        const layout = computeLayout(1280, 800, .bottom, 220, true, 52, hud_open, 240, metrics);
+        const status = sampleStatus(true, hud_open, 2);
 
         var batch = gl_renderer.RenderBatch.init();
         defer batch.deinit(std.testing.allocator);

@@ -7,7 +7,7 @@ const linux = std.os.linux;
 
 pub const default_theme_name = "midnight";
 pub const default_font_family = "DejaVu Sans Mono";
-pub const default_sidebar_width_px: u16 = 220;
+pub const default_sidebar_width_px: u16 = 280;
 pub const default_font_size_pt: u16 = 12;
 pub const default_opacity: f32 = 1.0;
 pub const default_scrollback_lines: u32 = 10_000;
@@ -119,6 +119,7 @@ const default_preset_specs = [_]PresetSpec{
 pub const UiConfig = struct {
     tab_position: TabPosition = .sidebar_left,
     sidebar_width_px: u16 = default_sidebar_width_px,
+    sidebar_compact: bool = false,
     status_bar_bottom: bool = true,
     agent_hud_open: bool = false,
     theme_name: []u8,
@@ -372,6 +373,7 @@ const RawPreset = struct {
 const RawUiConfig = struct {
     tab_position: ?[]const u8 = null,
     sidebar_width_px: ?i64 = null,
+    sidebar_compact: ?bool = null,
     status_bar_bottom: ?bool = null,
     agent_hud_open: ?bool = null,
     theme_name: ?[]const u8 = null,
@@ -489,6 +491,7 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Ui
             clampI64ToU16(w, sidebar_width_px_min, sidebar_width_px_max)
         else
             default_sidebar_width_px,
+        .sidebar_compact = raw.sidebar_compact orelse false,
         .status_bar_bottom = raw.status_bar_bottom orelse true,
         .agent_hud_open = raw.agent_hud_open orelse false,
         .theme_name = theme_name,
@@ -704,7 +707,7 @@ test "UiConfig.initDefault sets zero-top-tabs defaults and 5 presets with zero l
     defer cfg.deinit(allocator);
 
     try std.testing.expectEqual(TabPosition.sidebar_left, cfg.tab_position);
-    try std.testing.expectEqual(@as(u16, 220), cfg.sidebar_width_px);
+    try std.testing.expectEqual(default_sidebar_width_px, cfg.sidebar_width_px);
     try std.testing.expect(cfg.status_bar_bottom);
     try std.testing.expect(!cfg.agent_hud_open);
     try std.testing.expectEqualStrings("midnight", cfg.theme_name);

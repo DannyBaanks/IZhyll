@@ -11,6 +11,8 @@ pub const max_visible_rows: usize = 10;
 
 pub const PaletteAction = enum {
     new_workspace,
+    pick_folder,
+    toggle_compact,
     split_vertical,
     split_horizontal,
     close_pane,
@@ -52,6 +54,20 @@ pub const builtin_commands: []const CommandEntry = &.{
         .category = "Layout",
         .shortcut = "Ctrl+Shift+T",
         .keywords = "tab workspace window create open",
+    },
+    .{
+        .action = .pick_folder,
+        .title = "Open Folder...",
+        .category = "Layout",
+        .shortcut = "Ctrl+Shift+O",
+        .keywords = "folder directory path cd choose ruta carpeta",
+    },
+    .{
+        .action = .toggle_compact,
+        .title = "Shrink or Expand Sidebar",
+        .category = "Layout",
+        .shortcut = "",
+        .keywords = "sidebar compact icons narrow wide",
     },
     .{
         .action = .split_vertical,

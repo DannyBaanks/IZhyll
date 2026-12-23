@@ -102,6 +102,9 @@ pub const GlyphQuad = extern struct {
     kind: f32 = 0.0,
 };
 
+/// Proportional text of the interface. The terminal itself stays monospaced.
+pub const UiFont = enum { body, strong, small };
+
 pub const CursorShape = enum(u8) {
     block,
     underline,

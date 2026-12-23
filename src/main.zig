@@ -146,6 +146,10 @@ test {
     _ = @import("ui/gl_renderer.zig");
     _ = @import("ui/config.zig");
     _ = @import("ui/chrome.zig");
+    _ = @import("ui/sidebar.zig");
+    _ = @import("ui/strings.zig");
+    _ = @import("ui/icons.zig");
+    _ = @import("ui/folder_dialog.zig");
     _ = @import("ui/palette.zig");
     _ = @import("ui/agent_hud.zig");
 }

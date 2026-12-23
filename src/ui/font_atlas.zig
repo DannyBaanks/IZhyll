@@ -118,10 +118,9 @@ pub const ShapedGlyph = struct {
     y_offset_px: i16,
 };
 
-/// Proportional text of the interface. The terminal itself stays monospaced.
-pub const UiFont = enum { body, strong, small };
+pub const UiFont = types.UiFont;
 
-pub const UiLine = struct { height: i32, ascent: i32 };
+pub const UiLine = struct { em: i32, height: i32, ascent: i32 };
 
 /// A line of interface text; glyph positions are relative to its left end and baseline.
 pub const UiRun = struct {
@@ -643,7 +642,7 @@ pub const FontAtlas = struct {
 
     pub fn uiLine(self: *const FontAtlas, font: UiFont) UiLine {
         const metrics = self.ui_faces[@intFromEnum(font)].face.*.size.*.metrics;
-        return .{ .height = @intCast(@divTrunc(metrics.height + 63, 64)), .ascent = @intCast(@divTrunc(metrics.ascender + 32, 64)) };
+        return .{ .em = metrics.y_ppem, .height = @intCast(@divTrunc(metrics.height + 63, 64)), .ascent = @intCast(@divTrunc(metrics.ascender + 32, 64)) };
     }
 
     pub fn icon(self: *FontAtlas, kind: icons.Kind, phase: u8, size: u16) !types.AtlasGlyph {

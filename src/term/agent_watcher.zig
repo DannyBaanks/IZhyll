@@ -22,6 +22,7 @@ pub const Foreground = enum {
     interactive,
 };
 
+pub const Provider = proc_tree.Provider;
 pub const Turn = enum { idle, working, waiting };
 
 /// Reading the process tree is too slow for every pump, and its memory slower still.

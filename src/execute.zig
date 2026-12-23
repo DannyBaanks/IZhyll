@@ -14,6 +14,7 @@ const glob = @import("glob.zig");
 const test_expr = @import("test_expr.zig");
 const receipt = @import("receipt.zig");
 const heredoc = @import("heredoc.zig");
+const folder_dialog = @import("ui/folder_dialog.zig");
 const jobs = @import("jobs.zig");
 const trash = @import("trash.zig");
 const dataflow = @import("dataflow.zig");
@@ -485,8 +486,40 @@ const all_builtin_names = [_][]const u8{
     "jobs",    "fg",      "bg",         "wait",        "kill",   "trash",
     "undo",    "restore", "trash-list", "trash-purge", "df",     "alias",
     "unalias", "trap",    "echo",       "workspace",   "policy", "history",
-    "help",
+    "help",    "ruta",
 };
+
+fn changeDirectory(target: [:0]const u8) !bool {
+    var buf: [4096]u8 = undefined;
+    const old = std.c.getcwd(&buf, buf.len) orelse return error.WorkingDirectory;
+    if (c.chdir(target.ptr) != 0) {
+        c.perror("izhyll: cd");
+        return false;
+    }
+    try syncPwd();
+    if (c.setenv("OLDPWD", old, 1) != 0) return error.Environment;
+    return true;
+}
+
+/// `ruta [DIR]`: `cd` to a folder picked in the GNOME dialog, which opens at DIR.
+fn pickDirectory(from: [:0]const u8) !u8 {
+    var start_buf: [4096]u8 = undefined;
+    const start = std.c.realpath(from.ptr, &start_buf) orelse {
+        c.perror("izhyll: ruta");
+        return 1;
+    };
+    var dialog = folder_dialog.FolderDialog{};
+    try dialog.start("¿A qué carpeta vamos?", std.mem.span(start));
+    switch (dialog.wait()) {
+        .folder => |folder| {
+            const target = try std.posix.toPosixPath(folder);
+            return if (try changeDirectory(&target)) 0 else 1;
+        },
+        .unavailable => write(2, "izhyll: ruta: zenity is not installed\n"),
+        .pending, .cancelled => write(2, "izhyll: ruta: cancelled\n"),
+    }
+    return 1;
+}
 
 fn isBuiltinName(name: []const u8) bool {
     for (all_builtin_names) |b| if (eql(u8, name, b)) return true;
@@ -826,19 +859,16 @@ fn builtin(a: Allocator, state: *State, args: []const [:0]const u8, arg_quoted: 
             host.env("OLDPWD") orelse return error.MissingOldPwd
         else
             args[1];
-        var buf: [4096]u8 = undefined;
-        const old = std.c.getcwd(&buf, buf.len) orelse return error.WorkingDirectory;
-        if (c.chdir(target.ptr) != 0) {
-            c.perror("izhyll: cd");
-            return 1;
-        }
-        try syncPwd();
-        if (c.setenv("OLDPWD", old, 1) != 0) return error.Environment;
+        if (!try changeDirectory(target)) return 1;
         if (previous) {
             write(1, host.env("PWD").?);
             write(1, "\n");
         }
         return 0;
+    }
+    if (eql(u8, name, "ruta")) {
+        if (args.len > 2) return error.UnexpectedArgument;
+        return try pickDirectory(if (args.len == 2) args[1] else ".");
     }
     if (eql(u8, name, "pwd")) {
         if (args.len != 1) return error.UnexpectedArgument;
@@ -1169,7 +1199,7 @@ fn builtin(a: Allocator, state: *State, args: []const [:0]const u8, arg_quoted: 
     if (eql(u8, name, "help")) {
         write(1,
             \\IZhyll 1.0  |  Linux  |  Landlock + Provenance Policy + Safe-Trash + Dataflow
-            \\Builtins: cd  pwd  export  unset  set [-euo pipefail|--]  echo  test/[ ]
+            \\Builtins: cd  ruta  pwd  export  unset  set [-euo pipefail|--]  echo  test/[ ]
             \\          jobs  fg  bg  wait  kill  alias  unalias  trap  workspace  policy  history  help  exit
             \\Recovery: trash <path...>  undo/restore [--force] [id|last]  trash-list  trash-purge [keep]
             \\Dataflow: df from-csv | to-csv | to-table | where | select | sort-by | group-count | stats

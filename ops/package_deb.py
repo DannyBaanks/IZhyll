@@ -91,6 +91,7 @@ def build_deb(
             f"Priority: optional\n"
             f"Architecture: {arch}\n"
             f"Installed-Size: {installed_kib}\n"
+            f"Recommends: zenity\n"
             f"Depends: libc6, libreadline8t64 | libreadline8, libsdl2-2.0-0, libgl1, libfontconfig1, libfreetype6, libharfbuzz0b\n"
             f"Maintainer: DannyBaanks <danielbaanksyy@gmail.com>\n"
             f"Homepage: https://github.com/DannyBaanks/IZhyll\n"

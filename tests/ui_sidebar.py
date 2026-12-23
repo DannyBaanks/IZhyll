@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Drives the sidebar of izhyll-console under Xvfb with a real mouse: sessions must start in
+the folder shown, with the folder as their only writable place, and follow the GNOME dialog."""
+
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+CONSOLE_BIN = ROOT / "zig-out" / "bin" / "izhyll-console"
+SHELL_BIN = ROOT / "zig-out" / "bin" / "izhyll"
+SHOT_DIR = os.environ.get("IZHYLL_SHOT_DIR")
+PLUS = (252, 28)
+MENU_CLAUDE = (350, 166)
+MENU_TERMINAL = (350, 254)
+FOLDER_CHIP = (385, 27)
+# Folders of $HOME in the dialog, in order: bin, My project, other.
+PROJECT_ROW = (300, 131)
+OTHER_ROW = (300, 168)
+
+
+class ConsoleSidebar(unittest.TestCase):
+    def setUp(self) -> None:
+        for tool in ("Xvfb", "xdotool", "import"):
+            if not shutil.which(tool):
+                self.skipTest(f"{tool} not installed")
+        td = tempfile.TemporaryDirectory(prefix="izhyll_side_")
+        self.addCleanup(td.cleanup)
+        self.home = Path(td.name)
+        self.project = self.home / "My project"
+        self.other = self.home / "other"
+        for folder in (self.project, self.other, self.home / "bin"):
+            folder.mkdir()
+        # A stand-in agent: the kernel names a script after its file.
+        agent = self.home / "bin" / "claude"
+        agent.write_text('#!/bin/sh\npwd > started\necho no > ../outside\nstty -icanon -echo\nread -r line\n')
+        agent.chmod(0o755)
+        read_fd, write_fd = os.pipe()
+        xvfb = subprocess.Popen(
+            ["Xvfb", "-displayfd", str(write_fd), "-screen", "0", "1280x760x24", "-nolisten", "tcp"],
+            pass_fds=(write_fd,), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(self.stop, xvfb)
+        os.close(write_fd)
+        number = os.read(read_fd, 16).decode().strip()
+        os.close(read_fd)
+        self.env = {
+            "PATH": f"{self.home}/bin:{os.environ['PATH']}", "HOME": str(self.home), "LC_ALL": "C.UTF-8",
+            "TERM": "xterm-256color", "DISPLAY": f":{number}", "LIBGL_ALWAYS_SOFTWARE": "1",
+            "SDL_VIDEODRIVER": "x11", "SDL_AUDIODRIVER": "dummy", "INPUTRC": "/dev/null",
+            "GDK_BACKEND": "x11", "GSETTINGS_BACKEND": "memory",
+        }
+
+    @staticmethod
+    def stop(proc: subprocess.Popen) -> None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+    def x(self, *args: object) -> str:
+        return subprocess.run(["xdotool", *map(str, args)], env=self.env, check=True, timeout=15,
+                              capture_output=True, text=True).stdout
+
+    def start(self, *args: object, cwd: Path) -> None:
+        console = subprocess.Popen(
+            [str(CONSOLE_BIN), "--shell", str(SHELL_BIN), *map(str, args)],
+            cwd=cwd, env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(self.stop, console)
+        self.x("search", "--sync", "--onlyvisible", "--name", "IZhyll Console", "windowfocus", "--sync")
+        time.sleep(0.8)
+
+    def click(self, at: tuple[int, int]) -> None:
+        self.x("mousemove", *at)
+        time.sleep(0.15)
+        self.x("click", 1)
+        time.sleep(0.4)
+
+    def shot(self, name: str) -> None:
+        if SHOT_DIR:
+            subprocess.run(["import", "-window", "root", f"{SHOT_DIR}/{name}.png"], env=self.env, check=True)
+
+    def wait_text(self, path: Path) -> str:
+        for _ in range(60):
+            if path.exists() and path.read_text().endswith("\n"):
+                return path.read_text().strip()
+            time.sleep(0.1)
+        self.fail(f"{path} was never written")
+
+    def pick(self, row: tuple[int, int], title: str = "Which folder") -> None:
+        """Chooses a row of the GNOME dialog, which opens in the top left corner."""
+        window = self.x("search", "--sync", "--onlyvisible", "--name", title).split()[0]
+        time.sleep(1)
+        self.x("windowfocus", "--sync", window)
+        self.click(row)
+        self.shot("dialog")
+        self.x("key", "alt+o")
+        time.sleep(0.8)
+
+    def test_menu_starts_sessions_in_the_shown_folder(self) -> None:
+        self.start(self.project, cwd=self.home)
+        self.click(PLUS)
+        self.shot("menu")
+        self.click(MENU_CLAUDE)
+        self.assertEqual(self.wait_text(self.project / "started"), str(self.project))
+        self.assertFalse((self.home / "outside").exists(), "the session wrote outside its folder")
+        time.sleep(2)
+        self.shot("claude-waiting")
+        # From the agent's session, the menu offers the agent's folder. A plain terminal is read only.
+        self.click(PLUS)
+        self.click(MENU_TERMINAL)
+        time.sleep(0.6)
+        self.x("type", "--delay", 8, "echo no > readonly")
+        self.x("key", "Return")
+        time.sleep(0.6)
+        self.shot("terminal")
+        self.assertFalse((self.project / "readonly").exists())
+
+    def test_folder_that_does_not_exist_is_an_error(self) -> None:
+        bad = subprocess.run([str(CONSOLE_BIN), str(self.home / "missing")], env=self.env, cwd=self.home,
+                             capture_output=True, text=True, timeout=15)
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("missing", bad.stderr)
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/zenity"), "zenity not installed")
+    def test_an_agent_in_home_asks_for_a_folder_first(self) -> None:
+        self.start(cwd=self.home)
+        self.click(PLUS)
+        self.click(MENU_CLAUDE)
+        self.pick(PROJECT_ROW)
+        self.assertEqual(self.wait_text(self.project / "started"), str(self.project))
+        self.assertFalse((self.home / "started").exists())
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/zenity"), "zenity not installed")
+    def test_the_folder_button_and_ruta_move_the_terminal(self) -> None:
+        log = self.home / "receipts.jsonl"
+        self.start("--receipts", log, cwd=self.home)
+        self.x("type", "half written")
+        self.click(FOLDER_CHIP)
+        self.pick(PROJECT_ROW)
+        self.shot("moved")
+        self.x("search", "--onlyvisible", "--name", "IZhyll Console", "windowfocus")
+        self.x("type", "--delay", 8, "true first")
+        self.x("key", "Return")
+        time.sleep(0.4)
+        self.x("type", "--delay", 8, "ruta ..")
+        self.x("key", "Return")
+        self.pick(OTHER_ROW, "carpeta")
+        self.x("search", "--onlyvisible", "--name", "IZhyll Console", "windowfocus")
+        self.x("type", "--delay", 8, "true second")
+        self.x("key", "Return")
+        time.sleep(0.6)
+        self.shot("ruta")
+        text = log.read_text()
+        for word, folder in (("first", self.project), ("second", self.other)):
+            line = next((line for line in text.splitlines() if f'"{word}"' in line), "")
+            self.assertIn(f'"cwd":"{folder}"', line)
+
+
+if __name__ == "__main__":
+    unittest.main()
