@@ -434,7 +434,7 @@ pub fn emitDetail(scene: *Scene, area: types.RectPx, detail: Detail) !void {
     }
     const memory = try std.fmt.allocPrint(scene.arena, "{d} MB", .{detail.memory_mib});
     const memory_w = scene.measure.width(.small, memory);
-    if (right - memory_w > left + 2 * min_text) {
+    if (detail.memory_mib > 0 and right - memory_w > left + 2 * min_text) {
         try scene.label(right - memory_w, small_y, memory_w, .small, scene.muted(), memory);
         right -= memory_w + gap;
     }

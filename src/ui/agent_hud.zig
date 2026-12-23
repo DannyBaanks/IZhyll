@@ -415,7 +415,7 @@ pub fn emitDrawer(
     );
 
     if (rectValid(layout.close_btn)) {
-        try batch.pushSolid(allocator, layout.close_btn, types.Rgba.fromHex(0x21262D));
+        try batch.pushSolid(allocator, layout.close_btn, theme.fg.withAlpha(24));
         try batch.pushSplitBorder(allocator, layout.close_btn, 1, theme.divider);
         try pushText(
             allocator,
@@ -527,7 +527,7 @@ pub fn emitDrawer(
             .w = layout.inner_w,
             .h = card_h,
         };
-        const card_bg = if (card.focused) types.Rgba.fromHex(0x161B22) else types.Rgba.fromHex(0x10151C);
+        const card_bg = theme.fg.withAlpha(if (card.focused) 26 else 10);
         const border_color = if (card.has_alert)
             theme.alert_red
         else if (card.focused)

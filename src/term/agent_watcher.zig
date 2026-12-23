@@ -135,6 +135,8 @@ pub const PaneTelemetry = struct {
         const rss_before = self.rss_kib;
         self.processes = proc_tree.sample(self.pid, measure);
         if (self.processes.memory_kib) |kib| self.rss_kib = kib;
+        // An agent just started or ended: the last measure says nothing about it.
+        if (before.provider != self.processes.provider) self.last_memory_ms = null;
         return before.provider != self.processes.provider or
             rss_before / 1024 != self.rss_kib / 1024 or
             !std.mem.eql(u8, before.program(), self.processes.program());
