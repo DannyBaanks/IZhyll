@@ -221,6 +221,7 @@ fn modeTag(mode: term_contracts.SecurityMode) []const u8 {
         .readonly => "RO",
         .workspace_safe => "SAFE",
         .workspace_dev => "DEV",
+        .unprotected => "OPEN",
     };
 }
 
@@ -461,6 +462,7 @@ fn modeText(mode: term_contracts.SecurityMode, text: *const ui_strings.Strings) 
         .readonly => text.read_only,
         .workspace_safe => text.no_delete,
         .workspace_dev => text.can_edit,
+        .unprotected => text.unprotected,
     };
 }
 
@@ -471,15 +473,16 @@ fn placeName(folder: []const u8, text: *const ui_strings.Strings) []const u8 {
     return if (name.len > 0) name else "/";
 }
 
-fn paneTitle(pane: *const term_session.PaneRuntime, raw_title: []const u8, ui: *const RuntimeUi) []const u8 {
+fn paneTitle(pane: *const term_session.PaneRuntime, meta: *const term_mux.PaneMeta, ui: *const RuntimeUi) []const u8 {
     const text = ui.text;
+    if (meta.security.mode == .unprotected) return text.dash_panel;
     const running = &pane.telemetry.processes;
     if (running.provider == .terminal) {
         // Whatever title an agent left behind no longer applies.
         return if (pane.telemetry.turn != .idle and running.program().len > 0) running.program() else text.terminal;
     }
     if (ui.dashInfo(&pane.telemetry)) |info| if (info.name()) |name| return name;
-    const title = ui_sidebar.cleanTitle(raw_title);
+    const title = ui_sidebar.cleanTitle(meta.title);
     for ([_][]const u8{ "", "Terminal", "IZhyll", "Claude Code", @tagName(running.provider) }) |generic| {
         if (std.ascii.eqlIgnoreCase(title, generic)) return text.new_session;
     }
@@ -502,11 +505,12 @@ fn collectSessions(arena: std.mem.Allocator, mgr: *term_session.SessionManager, 
             .id = ws.id,
             .provider = provider,
             .turn = uiTurn(seen.turn),
-            .title = paneTitle(pane, meta.title, ui),
+            .title = paneTitle(pane, meta, ui),
             .context_pct = if (ui.dashInfo(seen)) |info| info.contextPercent() else null,
             .subtitle = try ui_sidebar.subtitle(arena, provider, place, ws.pane_count, ui.text),
             .waiting_ms = if (seen.turn == .waiting) ui.now_ms - seen.turn_since_ms else null,
             .read_only = meta.security.mode == .readonly,
+            .unprotected = meta.security.mode == .unprotected,
             .active = ws.active,
             .has_alert = ws.has_alert,
         });
@@ -589,11 +593,12 @@ fn collectPaneCards(allocator: std.mem.Allocator, mgr: *term_session.SessionMana
         const meta = mgr.mux.paneMeta(pane.id);
         cards[idx] = .{
             .pane_id = pane.id,
-            .title = paneTitle(pane, if (meta) |m| m.title else "", ui),
+            .title = if (meta) |m| paneTitle(pane, m, ui) else "",
             .provider = uiProvider(pane.telemetry.processes.provider),
             .turn = uiTurn(pane.telemetry.turn),
             .mode = modeText(if (meta) |m| m.security.mode else .readonly, ui.text),
             .read_only = if (meta) |m| m.security.mode == .readonly else true,
+            .unprotected = if (meta) |m| m.security.mode == .unprotected else false,
             .rss_mib = pane.telemetry.rss_kib / 1024,
             .ok_count = pane.telemetry.total_receipts -| pane.telemetry.denied_count,
             .denied_count = pane.telemetry.denied_count,
@@ -829,6 +834,27 @@ fn openSession(
     _ = mgr.spawnWorkspace(name, sec, .{ .argv = argv, .cwd = folder, .cols = cols, .rows = rows }) catch {};
 }
 
+/// Shows the claude-dash panel, the only thing that runs unprotected. Reached only from a
+/// click on the menu: nothing a pane prints or runs leads here.
+fn openPanel(mgr: *term_session.SessionManager, ui: *RuntimeUi, folder: []const u8, cols: u16, rows: u16) void {
+    const sec = term_contracts.PaneSecurityProfile{ .mode = .unprotected };
+    for (mgr.panes.items) |*pane| {
+        const meta = mgr.mux.paneMeta(pane.id) orelse continue;
+        if (meta.security.mode != .unprotected) continue;
+        if (pane.telemetry.exit_code != null) {
+            const grid = &pane.emu.grid;
+            mgr.restartPane(pane.id, sec, .{ .argv = &ui_dash.panel_argv, .cwd = folder, .cols = grid.cols, .rows = grid.rows }) catch return;
+        }
+        return mgr.mux.showPane(pane.id) catch {};
+    }
+    _ = mgr.spawnWorkspace(ui.text.dash_panel, sec, .{ .argv = &ui_dash.panel_argv, .cwd = folder, .cols = cols, .rows = rows }) catch {};
+}
+
+fn isPanel(mgr: *term_session.SessionManager, pane_id: u32) bool {
+    const meta = mgr.mux.paneMeta(pane_id) orelse return false;
+    return meta.security.mode == .unprotected;
+}
+
 /// Resumes a hibernated session in its own folder.
 fn wakeSession(
     allocator: std.mem.Allocator,
@@ -888,6 +914,8 @@ fn moveTerminal(allocator: std.mem.Allocator, mgr: *term_session.SessionManager,
     const pane = mgr.paneById(pane_id) orelse return false;
     const meta = mgr.mux.paneMeta(pane_id) orelse return false;
     if (pane.telemetry.exit_code != null or pane.telemetry.turn != .idle) return false;
+    // Its keys are commands of the panel, not a prompt.
+    if (meta.security.mode == .unprotected) return false;
     if (meta.security.mode != .readonly and !isAbove(meta.security.workspace_root, folder)) return false;
     const quoted = window_mod.shellQuotePath(allocator, folder) catch return false;
     defer allocator.free(quoted);
@@ -913,6 +941,7 @@ fn switchPermission(
     const pane = mgr.paneById(pane_id) orelse return;
     const meta = mgr.mux.paneMeta(pane_id) orelse return;
     const seen = &pane.telemetry;
+    if (meta.security.mode == .unprotected) return sendDesktopNotificationDetached(allocator, "IZhyll Console", ui.text.fixed_panel);
     if (seen.exit_code != null) return;
     if (pane.runs_command) return sendDesktopNotificationDetached(allocator, "IZhyll Console", ui.text.fixed_agent);
     if (seen.turn != .idle or term_watcher.hasChildren(seen.pid)) return sendDesktopNotificationDetached(allocator, "IZhyll Console", ui.text.busy_terminal);
@@ -1026,7 +1055,8 @@ fn executePaletteAction(
         .spawn_shell_dev => openSession(allocator, mgr, ui, shell_bin, base_security, .dev, folder, init_cols, init_rows),
         .toggle_write => switchPermission(allocator, mgr, ui, shell_bin, mgr.mux.activePaneId(), null),
         .undo_safe_trash => {
-            mgr.sendInput(mgr.mux.activePaneId(), "undo\n") catch {};
+            const id = mgr.mux.activePaneId();
+            if (!isPanel(mgr, id)) mgr.sendInput(id, "undo\n") catch {};
         },
         .reload_config => {
             _ = watcher.pollReload();
@@ -1235,13 +1265,14 @@ fn buildFrameBatch(
         });
         if (fpane) |pane| if (fmeta) |meta| {
             try ui_sidebar.emitDetail(&scene, layout.detail_rect, .{
-                .title = paneTitle(pane, meta.title, ui),
+                .title = paneTitle(pane, meta, ui),
                 .path = path,
                 .git_branch = status.git_branch,
                 .memory_mib = status.rss_mib,
                 .mode = modeText(meta.security.mode, ui.text),
                 .read_only = meta.security.mode == .readonly,
-                .can_switch = ui.can_switch,
+                .unprotected = meta.security.mode == .unprotected,
+                .can_switch = ui.can_switch and meta.security.mode != .unprotected,
                 .denied_count = status.denied_count,
                 .trash_count = status.trash_count,
                 .has_alert = status.has_alert,
@@ -1275,6 +1306,7 @@ fn buildFrameBatch(
             .folder = shortenHome(folder_buf[0..ui.menu_folder_len]),
             .terminal_mode = modeText(base_security.mode, ui.text),
             .agent_mode = ui.text.can_edit,
+            .panel = !ui.claude_dash.missing,
         });
         try drawMarks(allocator, batch, atlas, scene.marks.items[below_mark..]);
     }
@@ -1703,6 +1735,10 @@ pub fn main(init: std.process.Init) !void {
                                 .pane => |id| {
                                     ui.selection = .{};
                                     mgr.mux.showPane(id) catch {};
+                                    syncPaneSizesForLayout(&mgr, &cur_layout, metrics) catch {};
+                                },
+                                .open_panel => {
+                                    openPanel(&mgr, &ui, ui.menuFolder(), init_cols, init_rows);
                                     syncPaneSizesForLayout(&mgr, &cur_layout, metrics) catch {};
                                 },
                                 .menu_folder => {

@@ -25,6 +25,7 @@ pub const Session = struct {
     /// How full the agent's context is; null when unknown.
     context_pct: ?u8 = null,
     read_only: bool,
+    unprotected: bool = false,
     active: bool,
     has_alert: bool,
     /// Set when a click can wake it.
@@ -38,6 +39,7 @@ pub const Detail = struct {
     memory_mib: u64,
     mode: []const u8,
     read_only: bool,
+    unprotected: bool = false,
     /// Whether the permission is a button.
     can_switch: bool,
     denied_count: u64,
@@ -60,6 +62,7 @@ pub const Target = union(enum) {
     pane: u32,
     menu_folder,
     launch: Provider,
+    open_panel,
     /// Part of a panel that does nothing, but does not let the click through either.
     surface,
 };
@@ -187,6 +190,14 @@ fn fitPath(scene: *Scene, font: Font, path: []const u8, max_w: i32) ![]const u8 
         if (scene.measure.width(font, shorter) <= max_w) return shorter;
     }
     return if (at == 0) path else path[at + 1 ..];
+}
+
+const Permission = struct { icon: icons.Kind, ink: types.Rgba, back_alpha: u8 };
+
+pub fn permissionLook(theme: *const types.ThemeColors, read_only: bool, unprotected: bool) Permission {
+    if (unprotected) return .{ .icon = .unlock, .ink = theme.warn_amber, .back_alpha = 50 };
+    if (read_only) return .{ .icon = .lock, .ink = theme.fg.withAlpha(220), .back_alpha = 26 };
+    return .{ .icon = .pencil, .ink = theme.ok_green, .back_alpha = 40 };
 }
 
 const Tile = struct { back: types.Rgba, ink: types.Rgba };
@@ -394,20 +405,18 @@ fn emitRow(scene: *Scene, row: types.RectPx, session: Session, compact: bool) !v
         try scene.label(low_right - w, text_top + m.body_h, w, .small, color, context);
         low_right -= w + m.px(8);
     }
-    if (session.read_only) {
+    if (session.read_only or session.unprotected) {
         const alone = session.waiting_ms == null and session.context_pct == null;
-        try emitLock(scene, low_right, if (alone) row.y + @divTrunc(row.h - m.small_h, 2) else text_top + m.body_h);
+        const size = m.px(13);
+        const top = if (alone) row.y + @divTrunc(row.h - m.small_h, 2) else text_top + m.body_h;
+        const color = if (session.unprotected) theme.warn_amber else scene.muted();
+        try scene.sprite(.{ .x = low_right - size, .y = top, .w = size, .h = m.small_h }, size, if (session.unprotected) .unlock else .lock, color);
         low_right -= m.px(13 + 8);
         if (alone) right = low_right;
     }
     const title_color = if (session.has_alert) theme.alert_red else if (asleep) scene.muted() else theme.fg;
     try scene.label(x, text_top, right - x, .strong, title_color, session.title);
     try scene.label(x, text_top + m.body_h, low_right - x, .small, scene.muted(), session.subtitle);
-}
-
-fn emitLock(scene: *Scene, right: i32, top: i32) !void {
-    const size = scene.metrics.px(13);
-    try scene.sprite(.{ .x = right - size, .y = top, .w = size, .h = scene.metrics.small_h }, size, .lock, scene.muted());
 }
 
 /// Icon of who runs in a session, with a dot or spinner on its corner for whose turn
@@ -456,9 +465,9 @@ pub fn emitDetail(scene: *Scene, area: types.RectPx, detail: Detail) !void {
     }
     right -= m.px(6);
 
-    const mode_ink = if (detail.read_only) theme.fg.withAlpha(220) else theme.ok_green;
-    right = try emitPill(scene, area, right, left + min_text, detail.mode, mode_ink.withAlpha(if (detail.read_only) 26 else 40), mode_ink, .{
-        .icon = if (detail.read_only) .lock else .pencil,
+    const permission = permissionLook(theme, detail.read_only, detail.unprotected);
+    right = try emitPill(scene, area, right, left + min_text, detail.mode, permission.ink.withAlpha(permission.back_alpha), permission.ink, .{
+        .icon = permission.icon,
         .target = if (detail.can_switch) .toggle_write else null,
     });
     if (detail.trash_count > 0) {
@@ -522,6 +531,8 @@ pub const Menu = struct {
     folder: []const u8,
     terminal_mode: []const u8,
     agent_mode: []const u8,
+    /// Offer the claude-dash panel.
+    panel: bool = false,
 };
 
 const menu_order = [_]Provider{ .claude, .codex, .agy, .terminal };
@@ -533,9 +544,9 @@ pub fn emitMenu(scene: *Scene, menu: Menu) !void {
     const pad = m.px(6);
     const row_h = m.px(44);
     const heading_h = m.small_h + m.px(14);
-    const w = @min(m.px(320), menu.window_w);
+    const w = @min(m.px(340), menu.window_w);
     // The folder row, then one per provider.
-    const h = pad * 2 + heading_h + row_h * @as(i32, 1 + menu_order.len) + m.px(9);
+    const h = pad * 2 + heading_h + row_h * @as(i32, 1 + menu_order.len) + m.px(9) + if (menu.panel) row_h + m.px(9) else 0;
     const box = types.RectPx{
         .x = std.math.clamp(menu.x, 0, @max(0, menu.window_w - w - pad)),
         .y = std.math.clamp(menu.y, 0, @max(0, menu.window_h - h - pad)),
@@ -568,19 +579,28 @@ pub fn emitMenu(scene: *Scene, menu: Menu) !void {
     y += m.px(5);
 
     for (menu_order) |provider| {
-        const row = types.RectPx{ .x = x, .y = y, .w = inner_w, .h = row_h };
-        try scene.button(row, .{ .launch = provider }, m.px(9));
-        const tile = types.RectPx{ .x = x + m.px(9), .y = y + @divTrunc(row_h - m.px(26), 2), .w = m.px(26), .h = m.px(26) };
-        const look = providerTile(provider, theme);
-        try scene.fill(tile, look.back, m.px(8));
-        try scene.sprite(tile, m.px(15), providerIcon(provider), look.ink);
         const mode = if (provider == .terminal) menu.terminal_mode else menu.agent_mode;
-        const mode_w = scene.measure.width(.small, mode);
-        const mode_x = x + inner_w - m.px(12) - mode_w;
-        try scene.label(mode_x, y + @divTrunc(row_h - m.small_h, 2), mode_w, .small, scene.muted(), mode);
-        try scene.label(x + m.px(44), y + @divTrunc(row_h - m.body_h, 2), mode_x - x - m.px(52), .body, theme.fg, brand(provider, scene.text));
+        try emitMenuRow(scene, .{ .x = x, .y = y, .w = inner_w, .h = row_h }, .{ .launch = provider }, providerTile(provider, theme), providerIcon(provider), brand(provider, scene.text), mode, scene.muted());
         y += row_h;
     }
+    if (menu.panel) {
+        // Apart from the rest, because it is the only one without protection.
+        try scene.fill(.{ .x = x + m.px(8), .y = y + m.px(4), .w = inner_w - m.px(16), .h = 1 }, theme.fg.withAlpha(35), 0);
+        y += m.px(9);
+        try emitMenuRow(scene, .{ .x = x, .y = y, .w = inner_w, .h = row_h }, .open_panel, providerTile(.terminal, theme), .panel, scene.text.dash_panel, scene.text.unprotected, theme.warn_amber);
+    }
+}
+
+fn emitMenuRow(scene: *Scene, row: types.RectPx, target: Target, look: Tile, kind: icons.Kind, name: []const u8, mode: []const u8, mode_color: types.Rgba) !void {
+    const m = scene.metrics;
+    try scene.button(row, target, m.px(9));
+    const tile = types.RectPx{ .x = row.x + m.px(9), .y = row.y + @divTrunc(row.h - m.px(26), 2), .w = m.px(26), .h = m.px(26) };
+    try scene.fill(tile, look.back, m.px(8));
+    try scene.sprite(tile, m.px(15), kind, look.ink);
+    const mode_w = scene.measure.width(.small, mode);
+    const mode_x = row.x + row.w - m.px(12) - mode_w;
+    try scene.label(mode_x, row.y + @divTrunc(row.h - m.small_h, 2), mode_w, .small, mode_color, mode);
+    try scene.label(row.x + m.px(44), row.y + @divTrunc(row.h - m.body_h, 2), mode_x - row.x - m.px(52), .body, scene.theme.fg, name);
 }
 
 /// "Claude · folder" for agents; the folder alone for terminals.
@@ -722,6 +742,19 @@ test "a long list scrolls to its end and never draws over the head" {
             .session => try std.testing.expect(zone.rect.y >= 50 and zone.rect.y + zone.rect.h <= test_area.h),
             else => {},
         };
+    }
+}
+
+test "the panel is offered only with claude-dash, marked as unprotected" {
+    for ([_]bool{ false, true }) |panel| {
+        var frame: TestFrame = undefined;
+        frame.start();
+        defer frame.deinit();
+        try emitMenu(&frame.scene, .{ .x = 0, .y = 0, .window_w = 1200, .window_h = 800, .folder = "/p", .terminal_mode = "Solo lectura", .agent_mode = "Puede editar", .panel = panel });
+        var found = false;
+        for (frame.scene.zones.items) |zone| found = found or zone.target == .open_panel;
+        try std.testing.expectEqual(panel, found);
+        try std.testing.expectEqual(panel, frame.textY("Sin protección") != null);
     }
 }
 

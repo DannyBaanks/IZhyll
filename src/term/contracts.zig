@@ -11,6 +11,8 @@ pub const SecurityMode = enum {
     readonly,
     workspace_safe,
     workspace_dev,
+    /// Runs outside izhyll. Only for the claude-dash panel, which the user opens by hand.
+    unprotected,
 };
 
 pub const schema_version: u32 = 1;

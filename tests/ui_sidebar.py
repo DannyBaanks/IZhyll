@@ -18,6 +18,7 @@ PLUS = (252, 28)
 MENU_CLAUDE = (350, 166)
 MENU_AGY = (350, 254)
 MENU_TERMINAL = (350, 298)
+MENU_PANEL = (350, 351)
 FOLDER_CHIP = (385, 27)
 # The permission, with and without the Agent HUD (320 px) open.
 PERMISSION = (1140, 27)
@@ -59,6 +60,11 @@ if [ "$1" = run ]; then
     izhyll=$3; cd "$5"; shift 6
     "$izhyll" --claude -c 'exec "$0" "$@"' claude "$@"
     exit
+fi
+if [ $# = 0 ]; then
+    echo "[$TMUX]" >> "$HOME/{name}.panel"
+    stty -icanon -echo
+    exec dd of="$HOME/{name}.keys" bs=1 status=none
 fi
 [ "$*" = "status --json" ] || exit 9
 echo asked >> "$HOME/{name}.asked"
@@ -205,6 +211,38 @@ END
         self.assertEqual((self.project / "args").read_text().strip(), f"--conversation {SLEEPER}")
         self.assertFalse((self.home / "agy-dash.outside").exists(), "agy-dash ran outside izhyll")
         self.assertFalse((self.project / "claude-dash.run").exists())
+
+    def test_the_panel_opens_once_unprotected_and_gets_no_stray_keys(self) -> None:
+        self.env["TMUX"] = "/tmp/outer,1,0"
+        self.start(self.project, cwd=self.home)
+        self.wait_dashes()
+        self.click(PLUS)
+        self.shot("menu-panel")
+        self.click(MENU_PANEL)
+        panel = self.home / "claude-dash.panel"
+        self.assertEqual(self.wait_text(panel), "[]", "the panel was locked in or took the outer tmux")
+        time.sleep(0.8)
+        self.shot("panel")
+        # Neither the permission nor the undo command may type into it.
+        self.click(PERMISSION)
+        self.x("key", "ctrl+shift+u")
+        time.sleep(0.4)
+        self.x("type", "q")
+        time.sleep(0.4)
+        self.assertEqual((self.home / "claude-dash.keys").read_text(), "q")
+        # A session opened from the panel is protected as ever, and the panel opens only once.
+        self.click(PLUS)
+        self.click(MENU_TERMINAL)
+        time.sleep(0.6)
+        self.run_line("echo no > ../outside")
+        self.assertFalse((self.home / "outside").exists())
+        self.click(PLUS)
+        self.click(MENU_PANEL)
+        time.sleep(0.6)
+        self.x("type", "z")
+        time.sleep(0.4)
+        self.assertEqual((self.home / "claude-dash.keys").read_text(), "qz")
+        self.assertEqual(panel.read_text(), "[]\n")
 
     def test_menu_starts_agy(self) -> None:
         self.start(self.project, cwd=self.home)

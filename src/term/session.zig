@@ -66,6 +66,8 @@ pub fn buildIzhyllArgv(
             try argv.append(allocator, "--workspace-dev");
             try argv.append(allocator, security.workspace_root);
         },
+        // izhyll always protects; what runs without it is not started through here.
+        .unprotected => try argv.append(allocator, "--readonly"),
     }
     if (security.safe_delete and security.mode == .workspace_dev) {
         try argv.append(allocator, "--safe-delete");
@@ -690,4 +692,11 @@ test "a restarted pane keeps its place and screen and gets a new shell" {
         return;
     }
     return error.NewShellNeverSpoke;
+}
+
+test "izhyll is never started without protection" {
+    const argv = try buildIzhyllArgv(std.testing.allocator, "izhyll", .{ .mode = .unprotected, .safe_delete = true }, null);
+    defer std.testing.allocator.free(argv);
+    try std.testing.expectEqual(@as(usize, 2), argv.len);
+    try std.testing.expectEqualStrings("--readonly", argv[1]);
 }

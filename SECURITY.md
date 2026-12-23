@@ -23,6 +23,8 @@ Landlock ABI 3+ is a **filesystem-access LSM**, not a full VM or container:
 
 Landlock restricts IZhyll and its descendants. A process that was already running is not a descendant, so if a sandboxed command can reach its socket, that service acts with its own permissions. Examples: `systemd-run --user` / `systemctl --user`, the Docker or Podman daemon, D-Bus services, an existing `tmux` or `screen` server, `at`/`cron` spools, and local HTTP or MCP servers that write files. Neither the policy layer nor the receipts see what such a service does.
 
+The console adds one such service on request: `＋` → *claude-dash panel* runs claude-dash, and every session opened from it, outside Landlock. That pane is labelled *Unprotected*, and only a click on that menu entry opens it. While its `tmux` server runs, here or in any other terminal, a sandboxed command can reach its socket.
+
 If an agent must not have that route, run it as another user, or in a container or VM without those sockets.
 
 ## Receipts and agent timeouts: limits

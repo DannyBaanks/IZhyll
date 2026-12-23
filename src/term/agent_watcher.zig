@@ -348,6 +348,7 @@ pub fn formatStatusLine(allocator: std.mem.Allocator, security: contracts.PaneSe
         .readonly => "RO",
         .workspace_safe => "SAFE",
         .workspace_dev => "DEV",
+        .unprotected => "OPEN",
     };
     const allowed = telemetry.total_receipts -| telemetry.denied_count;
     return std.fmt.allocPrint(allocator, "{s} · {d}M · ok:{d} · deny:{d} · trash:{d}", .{

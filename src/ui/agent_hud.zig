@@ -35,6 +35,7 @@ pub const PaneCard = struct {
     turn: sidebar.Turn,
     mode: []const u8,
     read_only: bool,
+    unprotected: bool = false,
     rss_mib: u64,
     ok_count: u64,
     denied_count: u64,
@@ -295,8 +296,9 @@ fn emitCard(scene: *Scene, space: types.RectPx, card: PaneCard) !i32 {
     const memory_w = scene.measure.width(.small, memory);
     try scene.label(right - memory_w, y, memory_w, .small, scene.muted(), memory);
     const mark = m.px(13);
-    const ink = if (card.read_only) scene.muted() else theme.ok_green;
-    try scene.sprite(.{ .x = x, .y = y, .w = mark, .h = m.small_h }, mark, if (card.read_only) .lock else .pencil, ink);
+    const permission = sidebar.permissionLook(theme, card.read_only, card.unprotected);
+    const ink = if (card.read_only) scene.muted() else permission.ink;
+    try scene.sprite(.{ .x = x, .y = y, .w = mark, .h = m.small_h }, mark, permission.icon, ink);
     try scene.label(x + mark + m.px(6), y, right - memory_w - m.px(8) - x - mark - m.px(6), .small, ink, card.mode);
     y += m.small_h;
     if (counted) {

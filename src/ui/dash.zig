@@ -23,6 +23,10 @@ pub fn claudeArgv(allocator: std.mem.Allocator, izhyll: []const u8, folder: []co
         allocator.dupe([]const u8, &run);
 }
 
+/// The panel itself, unprotected: it keeps its state outside any project. Without TMUX, or
+/// a console started from the panel would move that one instead of showing it here.
+pub const panel_argv = [_][]const u8{ "/usr/bin/env", "-u", "TMUX", "-u", "TMUX_PANE", "claude-dash" };
+
 /// agy-dash becomes agy itself, so all of it can run inside.
 pub fn agyWakeArgv(allocator: std.mem.Allocator, izhyll: []const u8, folder: []const u8, id: []const u8) ![]const []const u8 {
     return allocator.dupe([]const u8, &.{ izhyll, "--agy", "-c", "exec \"$0\" \"$@\"", "agy-dash", "run", "--conversation", id, "--cwd", folder });
